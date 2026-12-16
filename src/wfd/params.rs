@@ -402,6 +402,11 @@ pub struct SinkParams {
     pub audio_codecs: Vec<AudioCodec>,
     pub idr_request_capability: bool,
     pub has_rtp_ports: bool,
+    /// Raw `wfd_video_formats` value from the last M3 response (used to cache
+    /// TV capabilities across runs).
+    pub raw_video_formats: String,
+    /// Raw `wfd_audio_codecs` value from the last M3 response.
+    pub raw_audio_codecs: String,
 }
 
 /// Split a parameter-body line into key/value. WFD uses `key: value`; the
@@ -477,6 +482,7 @@ impl SinkParams {
                     params.has_rtp_ports = true;
                 }
                 "wfd_video_formats" => {
+                    params.raw_video_formats = value.to_string();
                     video_seen = true;
                     if value.eq_ignore_ascii_case("none") {
                         continue;
@@ -498,6 +504,7 @@ impl SinkParams {
                     have_video = !params.video_codecs.is_empty();
                 }
                 "wfd_audio_codecs" => {
+                    params.raw_audio_codecs = value.to_string();
                     params.audio_codecs.clear();
                     if value.eq_ignore_ascii_case("none") {
                         continue;
@@ -528,7 +535,25 @@ impl SinkParams {
         Ok(params)
     }
 
-    /// Nested-list of supported CEA modes across all CBP-capable codecs.
+    /// Rebuild capability parameters from cached raw M3 video/audio values.
+    /// RTP ports in the returned value are placeholders; callers use this
+    /// only to list/select supported modes before a live connection.
+    pub fn from_raw_capabilities(
+        video_formats: &str,
+        audio_codecs: &str,
+        idr_request_capability: bool,
+    ) -> Result<Self, ParamsError> {
+        let body = format!(
+            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 1 0 mode=play\r\n\
+wfd_video_formats: {video_formats}\r\n\
+wfd_audio_codecs: {audio_codecs}\r\n\
+wfd_idr_request_capability: {}\r\n",
+            if idr_request_capability { 1 } else { 0 }
+        );
+        Self::parse(&body)
+    }
+
+    /// Nested-list of supported progressive modes across all CBP-capable codecs.
     pub fn supported_modes(&self) -> Vec<Mode> {
         let mut out = Vec::new();
         for mode in Mode::all_progressive() {
@@ -814,6 +839,7 @@ wfd_audio_codecs: AAC 00000001 00\n";
             audio_codecs: vec![],
             idr_request_capability: false,
             has_rtp_ports: true,
+            ..Default::default()
         };
         let desc_for = |name: &str| {
             let mode = Mode::from_cli(name).unwrap();
@@ -844,6 +870,20 @@ wfd_audio_codecs: AAC 00000001 00\n";
         assert_eq!(b("4k60"), 20000);
         assert_eq!(b("2560x1600p30"), 16000);
         assert!(Mode::from_cli("640x360p30").unwrap().default_bitrate_kbps() >= 1500);
+    }
+
+    #[test]
+    fn raw_capabilities_round_trip() {
+        let p = SinkParams::parse(SINK_BODY).unwrap();
+        let cached = SinkParams::from_raw_capabilities(
+            &p.raw_video_formats,
+            &p.raw_audio_codecs,
+            p.idr_request_capability,
+        )
+        .unwrap();
+        assert_eq!(cached.supported_modes(), p.supported_modes());
+        assert_eq!(cached.raw_video_formats, p.raw_video_formats);
+        assert_eq!(cached.raw_audio_codecs, p.raw_audio_codecs);
     }
 
 }

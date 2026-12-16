@@ -11,12 +11,13 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::audio::AudioRouting;
+use crate::caps_cache;
 use crate::media::{self, MediaPipeline, PipelineConfig, PipelineSource, UdpTarget};
 use crate::nm::{self, Peer, P2pDevice};
 use crate::picker::{self, PickOutcome};
 use crate::portal::PortalSession;
 use crate::rtsp_server::{self, WfdEvent};
-use crate::wfd::params::Mode;
+use crate::wfd::params::{Mode, SelectedFormats, SinkParams};
 use crate::iface;
 
 #[derive(Debug, Clone)]
@@ -164,20 +165,14 @@ async fn run_cast_inner(
         return Ok(());
     };
 
-    // ---- interactive TV / resolution picker ----
+    // ---- TV picker (only when several Wi-Fi Display sinks are discovered) ----
     let (mut candidates, select_sink) = match selection {
         PeerSelection::Single(peer) => (vec![peer], false),
         PeerSelection::Multiple(peers) => (peers, true),
     };
-    let select_mode = opts.mode.is_none();
-    let (peer, mode) = if select_sink || select_mode {
-        let target_name = if !select_sink && candidates.len() == 1 {
-            Some(display_peer_name(&candidates[0]).to_string())
-        } else {
-            None
-        };
+    let peer = if select_sink {
         let outcome = match with_shutdown(
-            picker::pick(&candidates, select_sink, select_mode, target_name.as_deref()),
+            picker::pick(&candidates, true, None, None),
             shutdown,
         )
         .await
@@ -189,54 +184,63 @@ async fn run_cast_inner(
             CancelOr::Done(o) => o,
         };
         match outcome {
-            PickOutcome::Selected { sink_index, mode: chosen_mode } => {
-                let idx = if select_sink {
-                    sink_index.ok_or_else(|| anyhow!("picker did not return a sink"))?
-                } else {
-                    0
-                };
-                let peer = candidates.swap_remove(idx.min(candidates.len().saturating_sub(1)));
-                let mode = match (select_mode, chosen_mode) {
-                    (true, Some(m)) => m,
-                    (false, _) => opts.mode.unwrap_or(picker::FALLBACK_MODE),
-                    (true, None) => return Err(anyhow!("picker did not return a resolution")),
-                };
-                (peer, mode)
+            PickOutcome::Selected { sink_index, .. } => {
+                let idx = sink_index.ok_or_else(|| anyhow!("picker did not return a sink"))?;
+                candidates.swap_remove(idx.min(candidates.len().saturating_sub(1)))
             }
             PickOutcome::Cancelled => {
                 info!("selection cancelled");
                 return Ok(());
             }
             PickOutcome::Unavailable(reason) => {
-                if select_sink {
-                    let list = candidates
-                        .iter()
-                        .map(|p| format!("{} ({})", display_peer_name(p), p.hw_address))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    bail!(
-                        "multiple WFD sinks found and the selection window is unavailable ({reason}); \
-                         re-run with --sink <name or MAC>: {list}"
-                    );
-                }
-                warn!("resolution picker unavailable ({reason}); using default mode {}", picker::FALLBACK_MODE);
-                let peer = candidates.remove(0);
-                let mode = opts.mode.unwrap_or(picker::FALLBACK_MODE);
-                (peer, mode)
+                let list = candidates
+                    .iter()
+                    .map(|p| format!("{} ({})", display_peer_name(p), p.hw_address))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                bail!(
+                    "multiple WFD sinks found and the selection window is unavailable ({reason}); \
+                     re-run with --sink <name or MAC>: {list}"
+                );
             }
         }
     } else {
-        let peer = candidates.remove(0);
-        let mode = opts.mode.unwrap_or(picker::FALLBACK_MODE);
-        (peer, mode)
+        candidates.remove(0)
     };
     info!(
-        "selected sink: {} ({}) [{}] at {}",
+        "selected sink: {} ({}) [{}]",
         display_peer_name(&peer),
         peer.hw_address,
-        peer.role_label(),
-        mode
+        peer.role_label()
     );
+
+    // ---- resolution selection from cached TV capabilities (if known) ----
+    // If this TV's M3 capabilities were seen before, show the TV-supported
+    // resolution popup now so the live handshake stays fast. Otherwise the
+    // popup is shown when the live M3 response arrives below.
+    let mut requested_mode = opts.mode;
+    if requested_mode.is_none() {
+        if let Some(cached_params) = caps_cache::load(&peer.hw_address) {
+            let supported = cached_params.supported_modes();
+            if !supported.is_empty() {
+                match pick_mode_popup(&supported, &peer, shutdown).await? {
+                    Some(mode) => {
+                        info!(mode = %mode, "selected stream mode from cached TV capabilities");
+                        requested_mode = Some(mode);
+                    }
+                    None => {
+                        info!("resolution selection cancelled");
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            debug!(
+                hw = %peer.hw_address,
+                "no cached TV capabilities yet; resolution will be chosen after M3"
+            );
+        }
+    }
 
     // ---- capture preparation (portal dialog) ----
     if !opts.test_pattern {
@@ -295,16 +299,10 @@ async fn run_cast_inner(
 
     // ---- drive the WFD RTSP session + media pipeline ----
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WfdEvent>();
-    let rtsp_handle = tokio::spawn(rtsp_server::serve_wfd_session(
-        stream,
-        mode,
-        opts.audio,
-        ev_tx,
-    ));
-
-    let bitrate = opts
-        .bitrate_kbps
-        .unwrap_or_else(|| mode.default_bitrate_kbps());
+    let (selection_tx, selection_rx) =
+        tokio::sync::oneshot::channel::<Result<SelectedFormats, ()>>();
+    let mut selection_tx = Some(selection_tx);
+    let rtsp_handle = tokio::spawn(rtsp_server::serve_wfd_session(stream, ev_tx, selection_rx));
 
     let mut outcome: Result<()> = Ok(());
     let mut last_status = Instant::now();
@@ -323,11 +321,58 @@ async fn run_cast_inner(
             }
             ev = ev_rx.recv() => {
                 match ev {
+                    Some(WfdEvent::Capabilities(params)) => {
+                        // Remember this TV's real M3 capabilities for next runs.
+                        caps_cache::save(&peer.hw_address, &params);
+                        match choose_from_capabilities(
+                            requested_mode,
+                            opts.audio,
+                            &params,
+                            &peer,
+                            shutdown,
+                        )
+                        .await
+                        {
+                            Ok(Some(selected)) => {
+                                info!(
+                                    mode = %selected.mode,
+                                    "selected stream mode supported by the TV"
+                                );
+                                match selection_tx.take() {
+                                    Some(tx) => {
+                                        if tx.send(Ok(selected)).is_err() {
+                                            outcome = Err(anyhow!(
+                                                "RTSP session ended before the mode selection could be applied"
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        outcome = Err(anyhow!("internal error: duplicate capability offer"));
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                info!("resolution selection cancelled");
+                                outcome = Ok(());
+                                break;
+                            }
+                            Err(e) => {
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
+                    }
                     Some(WfdEvent::Play(play)) => {
                         if cleanup.pipeline.is_some() {
                             warn!("ignoring duplicate PLAY from sink");
                             continue;
                         }
+                        let mode = play.selected.mode;
+                        let bitrate = opts
+                            .bitrate_kbps
+                            .unwrap_or_else(|| mode.default_bitrate_kbps());
                         let built = build_and_start_media(opts, cleanup, &play, mode, bitrate);
                         match built {
                             Ok(pipeline) => {
@@ -417,6 +462,91 @@ async fn run_cast_inner(
 
     rtsp_handle.abort();
     outcome
+}
+
+/// Show the resolution popup offering only the TV-supported modes, in
+/// picker order. Returns the chosen mode, or `Ok(None)` if cancelled. When
+/// no GUI picker is available, falls back to the best TV-supported mode.
+async fn pick_mode_popup(
+    supported: &[Mode],
+    peer: &Peer,
+    shutdown: &mut ShutdownFuture,
+) -> Result<Option<Mode>> {
+    let ordered = picker::modes_for_tv(supported);
+    if ordered.is_empty() {
+        bail!("the Fire TV advertised no supported progressive H.264 baseline video modes");
+    }
+    let target_name = display_peer_name(peer).to_string();
+    let outcome = match with_shutdown(
+        picker::pick(
+            std::slice::from_ref(peer),
+            false,
+            Some(&ordered),
+            Some(&target_name),
+        ),
+        shutdown,
+    )
+    .await
+    {
+        CancelOr::Cancelled => {
+            info!("cancelled while choosing a resolution");
+            return Ok(None);
+        }
+        CancelOr::Done(o) => o,
+    };
+    match outcome {
+        PickOutcome::Selected { mode: Some(mode), .. } => Ok(Some(mode)),
+        PickOutcome::Selected { mode: None, .. } => {
+            Err(anyhow!("resolution picker did not return a mode"))
+        }
+        PickOutcome::Cancelled => {
+            info!("resolution selection cancelled");
+            Ok(None)
+        }
+        PickOutcome::Unavailable(reason) => {
+            let mode = picker::default_for(&ordered)
+                .ok_or_else(|| anyhow!("no supported video mode is available"))?;
+            warn!(
+                "resolution picker unavailable ({reason}); using TV-supported default mode {mode}"
+            );
+            Ok(Some(mode))
+        }
+    }
+}
+
+/// Decide the stream mode once the Fire TV has reported its actual M3
+/// capabilities. With `--mode` (or a mode chosen from cached capabilities)
+/// the requested mode must be supported by the TV; otherwise a popup offers
+/// only the TV-supported modes (common modes first). Returns `Ok(None)` if
+/// the user cancelled the resolution popup.
+async fn choose_from_capabilities(
+    requested_mode: Option<Mode>,
+    audio: bool,
+    params: &SinkParams,
+    peer: &Peer,
+    shutdown: &mut ShutdownFuture,
+) -> Result<Option<SelectedFormats>> {
+    let supported = params.supported_modes();
+    if supported.is_empty() {
+        bail!("the Fire TV advertised no supported progressive H.264 baseline video modes");
+    }
+    info!(
+        supported_modes = supported.len(),
+        "TV capability list received from M3"
+    );
+    if let Some(requested) = requested_mode {
+        let selected = params
+            .select(requested, audio)
+            .map_err(|e| anyhow!("{e}"))?;
+        return Ok(Some(selected));
+    }
+    let Some(mode) = pick_mode_popup(&supported, peer, shutdown).await? else {
+        return Ok(None);
+    };
+    let selected = params
+        .select(mode, audio)
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(Some(selected))
 }
 
 fn build_and_start_media(

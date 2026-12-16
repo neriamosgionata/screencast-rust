@@ -1,4 +1,5 @@
 mod audio;
+mod caps_cache;
 mod iface;
 mod media;
 mod nm;

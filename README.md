@@ -83,32 +83,43 @@ Interactive selection:
 * When **more than one** Wi-Fi Display sink is discovered and `--sink` is not
   given, a native GTK popup (via `zenity`) lists the found TVs and waits for
   your choice. Cancelling exits cleanly without touching network/audio state.
-* When `--mode` is omitted, the same popup shows a **resolution** drop-down
-  containing **all 67 progressive Wi-Fi Display modes** from the CEA, VESA and
-  HH tables. The five common modes come first (default `1920x1080p60 (16 Mbit/s)`):
-  `1920x1080p60 (16 Mbit/s)`, `1920x1080p30 (10 Mbit/s)`,
-  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`;
-  then every other progressive mode ordered by pixel rate, including
-  `3840x2160`/`4096x2160` (4K, 24/25/30/50/60), `2560x1440` and `2560x1600`
-  (30/60), VESA modes and HH modes.
-  If both TV and resolution choices are needed they appear together in one window.
+* **Resolution choices are linked to the actual TV capability.** When
+  `--mode` is omitted, the resolution popup lists **only progressive modes that
+  the Fire TV itself advertised** in its WFD M3 capability response (CEA, VESA
+  and HH bitmaps), ordered with the common modes first
+  (`1920x1080p60 (16 Mbit/s)`, `1920x1080p30 (10 Mbit/s)`,
+  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`)
+  and the rest by pixel rate. Modes the TV does not support — including 4K,
+  1440p or 1600p when not advertised — never appear in the popup.
+* How the popup gets the real capabilities:
+  * Every live M3 exchange is saved per TV (keyed by its Wi-Fi Direct MAC) in
+    `~/.cache/screenshare/tv_caps.json` (or `$XDG_CACHE_HOME/screenshare/`).
+  * On the next cast to a known TV, the resolution popup is shown immediately
+    using that TV's cached capabilities; the live M3 response still
+    re-validates the selection and refreshes the cache.
+  * On the first cast to an unknown TV, the handshake pauses after the live M3
+    response, the popup appears with that TV's real modes, and the selection is
+    applied before M4. If the TV times out while you choose, the capabilities
+    have already been cached, so the next run shows the popup before connecting
+    and completes the handshake immediately.
+* The TV picker appears only when several Wi-Fi Display sinks are discovered
+  and `--sink` was not given. TV and resolution pickers are separate popups,
+  because the resolution list depends on the TV's M3 capabilities.
 * `--mode` accepts aliases (`1080p60`, `1080p30`, `720p60`, `720p30`, `480p60`,
   `1440p60`, `1600p30`, `4k30`, `4k60`, ...) or exact labels like
   `1920x1080p60`. `--mode` and `--sink` skip the corresponding popup entirely,
-  so the tool can still be scripted. If the popup cannot be shown
-  (no `zenity`/GUI), a single sink falls back to 1080p60 with a warning;
-  multiple sinks require `--sink`.
+  so the tool can still be scripted. If the resolution popup cannot be shown
+  (no `zenity`/GUI), the best TV-supported mode is used with a warning.
 
-Mode selection is intersected with the sink's M3 capability response
-(CEA/VESA/HH bitmaps); unsupported modes fail with the list of modes the sink
-advertises. Interlaced CEA modes (720x480i60, 720x576i50, 1080i50/60) are not
-offered because the capture/encode pipeline is progressive-only.
+The full 67-mode progressive WFD tables (CEA including 4K, VESA, HH) are built
+in, but a mode is only selectable/negotiated if the TV's M3 bitmaps advertise
+it. `--mode` requests are validated against the same M3 bitmaps. Interlaced
+CEA modes (720x480i60, 720x576i50, 1080i50/60) are not supported because the
+capture/encode pipeline is progressive-only.
 Bitrate defaults for the five common modes: 1080p60=16000, 1080p30=10000,
 720p60=7000, 720p30=4000, 480p60=2000 kbit/s; other modes use a
 bits-per-pixel heuristic capped at 20000 kbit/s (override with `--bitrate`).
-Fire TV advertises all CEA bits, VESA bits 0–27 and reserved bits 30–31, and
-all HH bits; the 4K and 2560×1440/1600 modes are implemented per the tables but
-have not yet been live-tested on the Fire TV.
+The 4K and 2560×1440/1600 modes have not yet been live-tested on the Fire TV.
 
 Stop with `Ctrl+C` (SIGINT) or SIGTERM; cleanup stops the media pipeline,
 closes the portal session, restores the audio sink, and deactivates/deletes the
@@ -138,7 +149,7 @@ temporary NetworkManager P2P profile.
 
 ## Measured offline on the target PC
 
-* `cargo test`: 36 tests covering WFD IE parsing, M3/M4 negotiation and
+* `cargo test`: 48 tests covering WFD IE parsing, M3/M4 negotiation and
   descriptor compatibility, RTSP framing, the full RTSP M1-M7 + IDR + TEARDOWN
   state machine against a fake sink, and a loopback RTP/MPEG-TS pipeline test
   (validates PT 33, <=7 TS packets/RTP datagram, PIDs 0x1011/0x1100, monotonic

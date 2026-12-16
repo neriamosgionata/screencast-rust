@@ -13,11 +13,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-use crate::wfd::params::{m3_query_body, Mode, SelectedFormats, SinkParams};
+use crate::wfd::params::{m3_query_body, SelectedFormats, SinkParams};
 use crate::wfd::rtsp::{parse_message, request, response, RtspMessage, RtspStart, WFD_PUBLIC};
 
 /// WFD default RTSP control port.
@@ -43,6 +43,10 @@ pub struct PlayInfo {
 
 #[derive(Debug, Clone)]
 pub enum WfdEvent {
+    /// Sent once after M3: the sink's advertised video/audio capabilities.
+    /// The orchestrator chooses a mode (possibly via the user popup) and
+    /// sends the SelectedFormats back on the session's selection channel.
+    Capabilities(SinkParams),
     Play(PlayInfo),
     IdrRequest,
     Ended { error: Option<String> },
@@ -53,6 +57,7 @@ enum Phase {
     AwaitM1,
     WaitM2,
     AwaitM3,
+    AwaitSelection,
     AwaitM4,
     WaitSetup,
     WaitPlay,
@@ -68,8 +73,6 @@ enum Pending {
 
 struct Session {
     phase: Phase,
-    mode: Mode,
-    with_audio: bool,
     session_id: String,
     next_cseq: u32,
     pending: Option<(u32, Pending)>,
@@ -86,8 +89,6 @@ struct Session {
 
 impl Session {
     fn new(
-        mode: Mode,
-        with_audio: bool,
         peer: SocketAddr,
         local: SocketAddr,
         events: mpsc::UnboundedSender<WfdEvent>,
@@ -95,8 +96,6 @@ impl Session {
         let now = Instant::now();
         Session {
             phase: Phase::AwaitM1,
-            mode,
-            with_audio,
             session_id: make_session_id(peer),
             next_cseq: 1,
             pending: None,
@@ -293,11 +292,14 @@ impl Session {
                     idr_request = params.idr_request_capability,
                     "sink capabilities"
                 );
-                let selected = params
-                    .select(self.mode, self.with_audio)
-                    .map_err(|e| format!("format negotiation failed: {e}"))?;
-                self.selected = Some(selected);
-                self.send_m4(write).await?;
+                // Pause negotiation until the orchestrator has chosen a
+                // mode for this specific TV (possibly via the user popup).
+                let _ = self.events.send(WfdEvent::Capabilities(params));
+                self.pending = None;
+                self.phase = Phase::AwaitSelection;
+                // Generous wait for the user: 5 minutes. A sink disconnect
+                // still ends the session because the read loop stays active.
+                self.deadline = Some(Instant::now() + Duration::from_secs(300));
             }
             Pending::M4 => {
                 debug!("<- M4 200 OK");
@@ -506,9 +508,8 @@ fn sleep_until_opt(deadline: Option<Instant>) -> impl std::future::Future<Output
 /// start, IDR requests and session end to the orchestrator.
 pub async fn serve_wfd_session(
     stream: TcpStream,
-    mode: Mode,
-    with_audio: bool,
     events: mpsc::UnboundedSender<WfdEvent>,
+    mut selection_rx: oneshot::Receiver<Result<SelectedFormats, ()>>,
 ) {
     let peer = match stream.peer_addr() {
         Ok(a) => a,
@@ -522,7 +523,7 @@ pub async fn serve_wfd_session(
     let local = stream.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], DEFAULT_CONTROL_PORT)));
     let _ = stream.set_nodelay(true);
     let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let mut session = Session::new(mode, with_audio, peer, local, events.clone());
+    let mut session = Session::new(peer, local, events.clone());
     info!(peer = %peer, local = %local, "sink connected on RTSP control channel");
 
     // Give the sink a brief moment before the source sends M1, matching the
@@ -550,6 +551,22 @@ pub async fn serve_wfd_session(
         };
 
         tokio::select! {
+            res = &mut selection_rx, if session.phase == Phase::AwaitSelection => {
+                match res {
+                    Ok(Ok(selected)) => {
+                        session.selected = Some(selected);
+                        if let Err(e) = session.send_m4(&mut write_half).await {
+                            error = Some(e);
+                            break 'outer;
+                        }
+                    }
+                    Ok(Err(())) | Err(_) => {
+                        info!("mode selection cancelled; closing sink connection");
+                        clean_end = true;
+                        break 'outer;
+                    }
+                }
+            }
             res = read_half.read_buf(&mut inbuf) => {
                 match res {
                     Ok(0) => {
@@ -649,6 +666,7 @@ pub async fn bind_control_listener(port: u16) -> std::io::Result<tokio::net::Tcp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wfd::params::Mode;
     use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
 
@@ -690,7 +708,11 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
         }
     }
 
-    async fn spawn_session() -> (FakeSink, mpsc::UnboundedReceiver<WfdEvent>) {
+    async fn spawn_session() -> (
+        FakeSink,
+        mpsc::UnboundedReceiver<WfdEvent>,
+        oneshot::Sender<Result<SelectedFormats, ()>>,
+    ) {
         let listener = TcpListener::bind(("127.0.0.1", 14300 + (std::process::id() % 1000) as u16)).await;
         let listener = match listener {
             Ok(l) => l,
@@ -701,8 +723,9 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
         let (server_stream, _) = listener.accept().await.unwrap();
         let client = FakeSink::new(connect.await.unwrap());
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(serve_wfd_session(server_stream, Mode::P720_60, true, tx));
-        (client, rx)
+        let (sel_tx, sel_rx) = oneshot::channel();
+        tokio::spawn(serve_wfd_session(server_stream, tx, sel_rx));
+        (client, rx, sel_tx)
     }
 
     async fn do_m1_m2(sink: &mut FakeSink) {
@@ -719,13 +742,25 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
         assert!(m2_resp.header("Public").unwrap().contains(WFD_PUBLIC));
     }
 
-    async fn negotiate_and_play(sink: &mut FakeSink, rx: &mut mpsc::UnboundedReceiver<WfdEvent>) -> String {
+    async fn negotiate_and_play(
+        sink: &mut FakeSink,
+        rx: &mut mpsc::UnboundedReceiver<WfdEvent>,
+        sel_tx: oneshot::Sender<Result<SelectedFormats, ()>>,
+    ) -> String {
         do_m1_m2(sink).await;
         let m3 = sink.expect_request("GET_PARAMETER").await;
         assert_eq!(m3.header("Content-Type"), Some("text/parameters"));
         assert!(m3.body_str().contains("wfd_client_rtp_ports"));
         let m3_cseq = m3.cseq().unwrap();
         sink.send(response(Some(m3_cseq), 200, "OK", &[("Content-Type", "text/parameters")], SINK_M3_BODY)).await;
+
+        let params = match rx.recv().await.unwrap() {
+            WfdEvent::Capabilities(p) => p,
+            other => panic!("expected Capabilities event, got {other:?}"),
+        };
+        assert_eq!(params.supported_modes(), vec![Mode::P720_60, Mode::P1080_30]);
+        let selected = params.select(Mode::P720_60, true).unwrap();
+        sel_tx.send(Ok(selected)).unwrap();
 
         let m4 = sink.expect_request("SET_PARAMETER").await;
         let m4_body = m4.body_str();
@@ -784,8 +819,8 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
 
     #[tokio::test]
     async fn full_handshake_stream_idr_teardown() {
-        let (mut sink, mut rx) = spawn_session().await;
-        let session_hdr = negotiate_and_play(&mut sink, &mut rx).await;
+        let (mut sink, mut rx, sel_tx) = spawn_session().await;
+        let session_hdr = negotiate_and_play(&mut sink, &mut rx, sel_tx).await;
 
         sink.send(request("GET_PARAMETER", "rtsp://localhost/wfd1.0", 12, &[], "wfd_idr_request\r\n")).await;
         let idr_resp = sink.recv().await;
@@ -805,7 +840,7 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
 
     #[tokio::test]
     async fn accepts_sink_m2_before_m1_response() {
-        let (mut sink, mut rx) = spawn_session().await;
+        let (mut sink, mut rx, _sel_tx) = spawn_session().await;
         let m1 = sink.expect_request("OPTIONS").await;
         let m1_cseq = m1.cseq().unwrap();
         // Sink asks OPTIONS first, then answers M1.
@@ -829,10 +864,15 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
 
     #[tokio::test]
     async fn rejects_m4_error_status() {
-        let (mut sink, mut rx) = spawn_session().await;
+        let (mut sink, mut rx, sel_tx) = spawn_session().await;
         do_m1_m2(&mut sink).await;
         let m3 = sink.expect_request("GET_PARAMETER").await;
         sink.send(response(m3.cseq(), 200, "OK", &[("Content-Type", "text/parameters")], SINK_M3_BODY)).await;
+        let params = match rx.recv().await.unwrap() {
+            WfdEvent::Capabilities(p) => p,
+            other => panic!("expected Capabilities, got {other:?}"),
+        };
+        sel_tx.send(Ok(params.select(Mode::P720_60, true).unwrap())).unwrap();
         let m4 = sink.expect_request("SET_PARAMETER").await;
         sink.send(response(m4.cseq(), 457, "Invalid Range", &[], "")).await;
         let ended = loop {
@@ -847,8 +887,8 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
 
     #[tokio::test]
     async fn sink_disconnect_while_streaming_is_clean_end() {
-        let (mut sink, mut rx) = spawn_session().await;
-        let _ = negotiate_and_play(&mut sink, &mut rx).await;
+        let (mut sink, mut rx, sel_tx) = spawn_session().await;
+        let _ = negotiate_and_play(&mut sink, &mut rx, sel_tx).await;
         drop(sink);
         match rx.recv().await.unwrap() {
             WfdEvent::Ended { error } => assert!(error.is_none()),
