@@ -217,17 +217,16 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
         _ => None,
     };
 
-    // Pace RTP output slightly above the configured stream payload budget
-    // (video + audio + PSI/PES/TS/RTP overhead). `udpsink` with sync=true and
-    // max-bitrate spreads each frame's RTP packets over the frame interval
-    // instead of emitting a 25-packet burst, keeping Wi-Fi queues shallow.
-    let audio_kbps = cfg.audio_bitrate_bps as u64 / 1000;
-    let pacing_bps = (cfg.bitrate_kbps as u64 + audio_kbps + 64) * 1150;
+    // Do not pace with `udpsink sync=true max-bitrate=...`: GstBaseSink's byte
+    // limiter serializes buffers at the cap, so the large 1 s IDR keyframe
+    // backs up the queue and delays subsequent video and audio packets every
+    // second. Send RTP immediately instead; the payloader already keeps
+    // packetisation minimal (7 TS packets/RTP, no RTP extensions).
     let tail = format!(
         "mpegtsmux name=mux alignment=7 ! \
          queue name=payq max-size-buffers=16 max-size-bytes=0 max-size-time=0 ! \
          rtpmp2tpay name=pay ssrc=1 pt=33 perfect-rtptime=false timestamp-offset=0 seqnum-offset=0 mtu=1400 auto-header-extension=false ! \
-         udpsink name=usink host={host} port={port} sync=true async=false max-bitrate={pacing_bps} qos-dscp=34"
+         udpsink name=usink host={host} port={port} sync=false async=false qos-dscp=34"
     );
 
     match audio_chain {
@@ -486,9 +485,10 @@ mod tests {
         assert!(desc.contains("rtpmp2tpay name=pay ssrc=1 pt=33"));
         assert!(desc.contains("mtu=1400"));
         assert!(desc.contains("auto-header-extension=false"));
-        // Pacing budget: (7000 video + 128 audio + 64 overhead) * 1.15 * 1000.
-        assert!(desc.contains("sync=true async=false max-bitrate=8270800"));
-        assert!(desc.contains("qos-dscp=34"));
+        // Deliver frames immediately: byte-rate pacing at the sink queues
+        // keyframes and adds a deterministic per-keyframe delay to A/V.
+        assert!(desc.contains("sync=false async=false qos-dscp=34"));
+        assert!(!desc.contains("max-bitrate"));
         assert!(desc.contains("port=54321"));
         assert!(!desc.contains("x264enc"));
     }
