@@ -170,7 +170,7 @@ async fn run_cast_inner(
         PeerSelection::Single(peer) => (vec![peer], false),
         PeerSelection::Multiple(peers) => (peers, true),
     };
-    let peer = if select_sink {
+    let mut peer = if select_sink {
         let req = PickerRequest {
             peers: &candidates,
             select_sink: true,
@@ -267,6 +267,17 @@ async fn run_cast_inner(
             );
         }
     }
+
+    // Waiting on the portal dialog / resolution popup can exceed NetworkManager's
+    // discovery lifetime and remove the peer object from D-Bus. Re-resolve the
+    // peer by MAC (rescanning if necessary) before connecting.
+    peer = match refresh_peer(&nm_conn, &p2p_device, &peer, shutdown).await? {
+        Some(updated) => updated,
+        None => {
+            info!("cancelled while refreshing TV discovery");
+            return Ok(());
+        }
+    };
 
     // ---- audio routing (after the dialog so local audio is not silent while waiting) ----
     if opts.audio && !opts.test_pattern {
@@ -646,6 +657,60 @@ fn peer_matches(peer: &Peer, target: &str) -> bool {
 enum PeerSelection {
     Single(Peer),
     Multiple(Vec<Peer>),
+}
+
+/// Ensure the selected TV still has a live NetworkManager peer object and
+/// return its current object path (matched by Wi-Fi Direct MAC). If the old
+/// peer aged out while waiting for the portal dialog/popup, restart discovery
+/// and wait for the TV to reappear.
+async fn refresh_peer(
+    conn: &zbus::Connection,
+    device: &P2pDevice,
+    peer: &Peer,
+    shutdown: &mut ShutdownFuture,
+) -> Result<Option<Peer>> {
+    if let Ok(peers) = nm::list_wfd_peers(conn, device).await {
+        if let Some(found) = peers
+            .into_iter()
+            .find(|p| p.hw_address.eq_ignore_ascii_case(&peer.hw_address))
+        {
+            return Ok(Some(found));
+        }
+    }
+    info!(
+        hw = %peer.hw_address,
+        "TV peer aged out of Wi-Fi Direct discovery; rescanning..."
+    );
+    if let Err(e) = nm::start_find(conn, device).await {
+        debug!("restart discovery failed: {e}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match with_shutdown(tokio::time::sleep(Duration::from_millis(250)), shutdown).await {
+            CancelOr::Cancelled => return Ok(None),
+            CancelOr::Done(()) => {}
+        }
+        if let Ok(peers) = nm::list_wfd_peers(conn, device).await {
+            if let Some(found) = peers
+                .into_iter()
+                .find(|p| p.hw_address.eq_ignore_ascii_case(&peer.hw_address))
+            {
+                info!(
+                    name = %display_peer_name(&found),
+                    hw = %found.hw_address,
+                    "TV reappeared in Wi-Fi Direct discovery"
+                );
+                return Ok(Some(found));
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the Fire TV ({}) is no longer visible in Wi-Fi Direct discovery; \
+                 make sure it is still on the Display Mirroring screen and try again.",
+                peer.hw_address
+            );
+        }
+    }
 }
 
 fn sorted_sink_candidates(seen: &BTreeMap<String, Peer>) -> Vec<Peer> {
