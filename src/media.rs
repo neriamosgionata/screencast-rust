@@ -116,7 +116,8 @@ pub fn required_elements(test_pattern: bool, with_audio: bool) -> Vec<&'static s
         elements.push("intervideosink");
         elements.push("intervideosrc");
         elements.push("videorate");
-        elements.push("videoscale");
+        // Scaling + aspect-preserving borders + colour conversion are done on
+        // the GPU by vapostproc (VA-API VPP), avoiding a CPU videoscale pass.
         elements.push("vapostproc");
     }
     if with_audio {
@@ -169,9 +170,8 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
              intervideosink name=vcap channel=screenshare-video async=false sync=false max-lateness=-1 \
              intervideosrc name=vin channel=screenshare-video do-timestamp=false timeout=18446744073709551615 ! \
              videorate ! \
-             videoscale add-borders=true ! \
-             video/x-raw,width={w},height={h},framerate={fps}/1 ! \
-             vapostproc ! \
+             vapostproc add-borders=true ! \
+             video/x-raw(memory:VAMemory),format=NV12,width={w},height={h},framerate={fps}/1 ! \
              queue name=vqueue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
              vah264enc name=venc {enc} ! \
              h264parse config-interval=-1 ! \
@@ -503,8 +503,12 @@ mod tests {
         let desc = pipeline_description(&cfg);
         assert!(desc.contains("timeout=18446744073709551615"), "{desc}");
         assert!(desc.contains("videorate"));
-        assert!(desc.contains("videoscale add-borders=true"));
-        assert!(desc.contains("video/x-raw,width=1920,height=1080,framerate=60/1"));
+        // Scaling/CSC must happen on the GPU (vapostproc), not CPU videoscale.
+        assert!(desc.contains("vapostproc add-borders=true"));
+        assert!(!desc.contains("videoscale"));
+        assert!(desc.contains(
+            "video/x-raw(memory:VAMemory),format=NV12,width=1920,height=1080,framerate=60/1"
+        ));
         assert!(desc.contains("pulsesrc name=asrc device=screenshare_cast_1.monitor"));
     }
 

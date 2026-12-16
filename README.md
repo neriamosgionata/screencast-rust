@@ -17,8 +17,8 @@ Rust control plane:
   P2P connect -> RTSP (WFD M1-M16) server -> media supervision -> cleanup
                                                             |
 Media pipeline (GStreamer, driven from Rust):
-  pipewiresrc -> videoscale -> vapostproc -> vah264enc (VA-API, CBR, 1s GOP,
-  constrained baseline, no B-frames) --\
+  pipewiresrc -> videorate -> vapostproc (GPU scale + letterbox + CSC, add-borders=true)
+  -> vah264enc (VA-API, CBR, 1s GOP, constrained baseline, no B-frames) --\
   pulsesrc (cast sink monitor) -> aresample -> aconv -> avenc_aac --+-> mpegtsmux
   (PIDs 0x1011 video / 0x1100 audio, alignment=7) -> rtpmp2tpay (PT 33) -> udpsink
 ```
@@ -154,8 +154,14 @@ temporary NetworkManager P2P profile.
 * Capture path note: the GNOME portal node is natively the monitor's full
   resolution (2560×1600 BGRx up to 165 Hz on this laptop). `intervideosink`/
   `intervideosrc` decouples `pipewiresrc` from the WFD output caps, then
-  `videorate` + `videoscale add-borders=true` converts to the chosen mode
-  (preserving the 16:10 aspect ratio inside 16:9, no stretching).
+  `videorate` + `vapostproc add-borders=true` scales/letterboxes/colour-converts
+  on the GPU directly into VA memory consumed by `vah264enc`, preserving the
+  16:10 aspect ratio inside 16:9 without stretching and avoiding a CPU
+  `videoscale` pass. Optimisation measured with the same synthetic 2560×1600
+  BGRx@60 capture-to-1080p60 chain across repeated runs: CPU dropped from
+  **~73–79% to ~38–41% of one core** (~45–50% lower CPU) while the iGPU (VA-API
+  encoder) busy rose only from ~14–15% to ~17–20%, i.e. the scaling work moves
+  to the otherwise idle iGPU.
 * Black-flicker fix: `intervideosrc` defaults to injecting black frames after a
   1 second buffer timeout, which caused occasional whole-screen black flashes
   when capture briefly stalled. The pipeline now sets
