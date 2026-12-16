@@ -20,7 +20,9 @@ Media pipeline (GStreamer, driven from Rust):
   pipewiresrc -> videorate -> vapostproc (GPU scale + letterbox + CSC, add-borders=true)
   -> vah264enc (VA-API, CBR, 1s GOP, constrained baseline, no B-frames) --\
   pulsesrc (cast sink monitor) -> aresample -> aconv -> avenc_aac --+-> mpegtsmux
-  (PIDs 0x1011 video / 0x1100 audio, alignment=7) -> rtpmp2tpay (PT 33) -> udpsink
+  (PIDs 0x1011 video / 0x1100 audio, alignment=7) -> rtpmp2tpay (PT 33, mtu=1400,
+  auto-header-extension=false) -> udpsink (sync=true, max-bitrate paced at
+  1.15x stream budget, qos-dscp=34 AF41)
 ```
 
 * One clock pipeline, MPEG-TS PTS/PCR for A/V sync; no RTP retransmission,
@@ -167,6 +169,42 @@ temporary NetworkManager P2P profile.
   when capture briefly stalled. The pipeline now sets
   `timeout=18446744073709551615` (disabled), and a regression unit test asserts
   that value is present in the portal pipeline description.
+
+## Network optimisation
+
+WFD packetisation was already at the protocol minimum and remains so:
+* every RTP datagram carries the maximum 7 MPEG-TS packets (1316 B payload;
+  0 partial packets), RTP header = 0.90% of payload, UDP/IPv4 = 2.1%, no RTP
+  extensions/CSRC/padding, no null TS stuffing; total wire rate is ~3% over the
+  configured video+audio bitrate (RTP PT 33 is fixed by WFD).
+* The problem was **burstiness**: each 60 fps video frame was emitted as a
+  ~25-packet instant burst. On the synthetic 1080p60 chain (16 Mbit/s video +
+  128 kbit/s AAC) the old `udpsink` produced up to **49 KB in a 1 ms window**,
+  with 70% of 4 ms bins empty and inter-packet gaps up to 17–33 ms, which fills
+  Wi-Fi queues and can trigger aggregation/retry spikes.
+
+Changes:
+* `udpsink` now uses `sync=true async=false` with `max-bitrate` set to
+  `(video_kbit + audio_kbit + 64) * 1.15` kbit/s (15% headroom above the real
+  stream payload budget) so RTP packets are spread over each frame interval
+  instead of burst-sent, while average throughput stays unchanged.
+* IP QoS marking `qos-dscp=34` (AF41) on RTP packets (Wi-Fi WMM prioritisation).
+* Explicit `mtu=1400` (7 TS packets/RTP) and `auto-header-extension=false` on
+  `rtpmp2tpay` to pin the zero-extension overhead.
+
+Measured with the same synthetic 2560×1600@60 -> 1080p60 workload:
+
+| Metric | Before | After |
+|---|---|---|
+| Avg UDP payload rate | 16.45 Mbit/s | 16.49 Mbit/s (unchanged, 0 RTP gaps) |
+| Max burst in 1 ms | 49.1 KB | **4.0 KB** (~12× lower) |
+| Max burst in 5 ms | 49.1 KB | **13.3 KB** |
+| Max inter-packet gap | 16.8–33.4 ms | **7.8 ms** |
+| Empty 4 ms bins | 70.0% | **5.7%** |
+| TS packets/RTP packet | 7 (100%) | 7 (100%) |
+
+`selftest --seconds 4` with the new paced `udpsink`: 59.9 video fps, 7.48 Mbit/s
+RTP, zero RTP sequence gaps — PASSED.
 
 ## Measured offline on the target PC
 
