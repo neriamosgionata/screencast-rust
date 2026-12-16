@@ -1,0 +1,28 @@
+[package]
+name = "screenshare"
+version = "0.1.0"
+edition = "2021"
+description = "Low-resource Miracast (Wi-Fi Display) screen caster for Fire TV"
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "6", features = ["tokio"] }
+bytes = "1"
+futures-util = "0.3"
+gstreamer = { version = "0.25", features = ["v1_28"] }
+gstreamer-video = { version = "0.25", features = ["v1_28"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,143 @@
+# screenshare
+
+A small, resource-focused Miracast (Wi-Fi Display) sender for Linux, built for
+casting this PC's screen and audio to a Fire TV's built-in **Display Mirroring**
+receiver. No app is needed on the TV.
+
+The PC-side control plane is Rust; GStreamer (via `gstreamer-rs`) is used only
+for the media graph (PipeWire capture, VA-API H.264, AAC, MPEG-TS, RTP).
+
+## How it works
+
+```
+Fire TV (Display Mirroring)  <-- Wi-Fi Direct (P2P)  -->  NetworkManager / wpa_supplicant
+                                                            ^
+Rust control plane:
+  discovery -> peer selection -> xdg portal capture -> audio routing ->
+  P2P connect -> RTSP (WFD M1-M16) server -> media supervision -> cleanup
+                                                            |
+Media pipeline (GStreamer, driven from Rust):
+  pipewiresrc -> videoscale -> vapostproc -> vah264enc (VA-API, CBR, 1s GOP,
+  constrained baseline, no B-frames) --\
+  pulsesrc (cast sink monitor) -> aresample -> aconv -> avenc_aac --+-> mpegtsmux
+  (PIDs 0x1011 video / 0x1100 audio, alignment=7) -> rtpmp2tpay (PT 33) -> udpsink
+```
+
+* One clock pipeline, MPEG-TS PTS/PCR for A/V sync; no RTP retransmission,
+  no latency-hiding 500 ms budget.
+* Audio is routed automatically: a temporary null sink becomes the default
+  sink and running playback streams are moved to it, so the TV receives the
+  system mix and the laptop is silent while casting. Everything is restored on
+  stop.
+* Hardware H.264 only (`vah264enc`). There is intentionally no silent software
+  encoder fallback.
+
+## Requirements
+
+* Linux with GNOME Wayland + `xdg-desktop-portal` ScreenCast (tested on Ubuntu
+  26.04 with portal v5), PipeWire + `pipewire-pulse`, `pactl`.
+* NetworkManager-managed Wi-Fi with P2P support and `wpa_supplicant` compiled
+  with `CONFIG_P2P`/Wi-Fi Display (the test PC: MediaTek MT7922, wpa_supplicant
+  2.11, NM 1.54).
+* GStreamer 1.28 with `pipewiresrc`, `vapostproc`, `vah264enc`, `h264parse`,
+  `pulsesrc`, `avenc_aac`, `mpegtsmux`, `rtpmp2tpay`, `udpsink`.
+  Build-time headers: `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`
+  (plus `pkg-config`).
+* Fire TV in **Settings > Display & Sounds > Enable Display Mirroring**
+  (or hold Home > Mirroring) and left on that screen while connecting.
+* UFW or another firewall: allow inbound TCP 7236 on the `p2p-*` interface if
+  enabled. On this PC UFW is disabled (`/etc/ufw/ufw.conf` `ENABLED=no`).
+
+## Build
+
+```bash
+cargo build --release
+```
+
+## Usage
+
+```bash
+# Cast interactively: a GTK popup asks for the Fire TV when several are found
+# and lets you choose the stream resolution (1080p60 default in the list)
+./target/release/screenshare
+
+# Skip the popups by choosing explicitly (sink name or MAC substring, mode, bitrate)
+./target/release/screenshare --sink "Fire TV" --mode 1080p60 --bitrate 16000
+./target/release/screenshare --sink "Fire TV" --mode 1080p30
+./target/release/screenshare --mode 720p60
+./target/release/screenshare --no-audio
+./target/release/screenshare --av-offset-ms 64      # adjust A/V sync if needed
+
+# Diagnostics (no TV needed)
+./target/release/screenshare doctor                 # dependency / P2P / portal checks
+./target/release/screenshare selftest --seconds 3   # synthetic H.264/AAC -> RTP -> TS validation
+./target/release/screenshare capture-selftest       # real portal capture, no TV (opens share dialog)
+./target/release/screenshare list                   # discover sinks (TV in mirroring mode)
+
+# Extra logs
+./target/release/screenshare -v
+```
+
+Interactive selection:
+
+* When **more than one** Wi-Fi Display sink is discovered and `--sink` is not
+  given, a native GTK popup (via `zenity`) lists the found TVs and waits for
+  your choice. Cancelling exits cleanly without touching network/audio state.
+* When `--mode` is omitted, the same popup shows a **resolution** drop-down:
+  `1920x1080p60 (16 Mbit/s)`, `1920x1080p30 (10 Mbit/s)`,
+  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`.
+  If both choices are needed they appear together in one window.
+* `--mode` and `--sink` skip the corresponding popup entirely, so the tool can
+  still be scripted. If the popup cannot be shown (no `zenity`/GUI), a single
+  sink falls back to 1080p60 with a warning; multiple sinks require `--sink`.
+
+Mode selection is intersected with the sink's M3 capability response;
+unsupported modes fail with the list of modes the sink advertises.
+Bitrate defaults per mode: 1080p60=16000, 1080p30=10000, 720p60=7000,
+720p30=4000, 480p60=2000 kbit/s (override with `--bitrate`).
+
+Stop with `Ctrl+C` (SIGINT) or SIGTERM; cleanup stops the media pipeline,
+closes the portal session, restores the audio sink, and deactivates/deletes the
+temporary NetworkManager P2P profile.
+
+## Live verification on the target PC + Fire TV
+
+* Real cast verified live: NetworkManager P2P activation to the Fire TV,
+  GNOME portal capture, audio routed to the temporary sink, full WFD RTSP
+  M1–M7 handshake and M16 keep-alives (sink answered 200 OK), 720p60 at
+  ~7.4 Mbit/s and 1080p60 at ~16.6 Mbit/s, both at ~60.0 video fps / 46.8 AAC
+  fps with no stalling. The 1080p60 session ran >4 minutes continuously.
+* Measured while casting 720p60: ~48.8% of one core, RSS ~148 MB (20 threads).
+* Ctrl+C/SIGINT cleanup was verified live: pipeline stopped, portal session
+  closed, default audio sink restored, temporary cast sink unloaded, P2P
+  connection deactivated and no temp profile/sink/interface left behind.
+* Capture path note: the GNOME portal node is natively the monitor's full
+  resolution (2560×1600 BGRx up to 165 Hz on this laptop). `intervideosink`/
+  `intervideosrc` decouples `pipewiresrc` from the WFD output caps, then
+  `videorate` + `videoscale add-borders=true` converts to the chosen mode
+  (preserving the 16:10 aspect ratio inside 16:9, no stretching).
+
+## Measured offline on the target PC
+
+* `cargo test`: 36 tests covering WFD IE parsing, M3/M4 negotiation and
+  descriptor compatibility, RTSP framing, the full RTSP M1-M7 + IDR + TEARDOWN
+  state machine against a fake sink, and a loopback RTP/MPEG-TS pipeline test
+  (validates PT 33, <=7 TS packets/RTP datagram, PIDs 0x1011/0x1100, monotonic
+  PCR/PTS, zero RTP sequence gaps).
+* `selftest --seconds 5`: 59.9 video fps, 46.7 AAC fps, 7.46 Mbit/s RTP,
+  zero sequence gaps, 100 PCR updates (monotonic); process CPU ~19% of one core
+  **including** the test pattern generator, UDP receiver and byte-level
+  validator; peak RSS ~125 MB including GStreamer libraries and VA driver.
+  (The real cast process does not run the generator or receiver.)
+
+## Known limits / notes
+
+* DRM/protected video may render black on the TV depending on the app/browser.
+* Only the whole monitor (embedded cursor) is captured, not individual windows.
+* If 5 GHz infrastructure Wi-Fi and 2.4 GHz Wi-Fi Direct sharing one radio
+  causes stutter on your AP, connect the laptop to the 2.4 GHz AP band (or use
+  Ethernet for internet) so the radio can coexist. The included status line
+  reports fps and bitrate every 2 seconds to make this visible.
+* Audio is 2-channel AAC-LC 48 kHz at 128 kbit/s. LPCM is not implemented.
+* Wi-Fi Direct role negotiation uses NetworkManager's default (GO intent 7);
+  the Fire TV's Display Mirroring receiver is expected to become group owner.
