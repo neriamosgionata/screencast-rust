@@ -83,18 +83,32 @@ Interactive selection:
 * When **more than one** Wi-Fi Display sink is discovered and `--sink` is not
   given, a native GTK popup (via `zenity`) lists the found TVs and waits for
   your choice. Cancelling exits cleanly without touching network/audio state.
-* When `--mode` is omitted, the same popup shows a **resolution** drop-down:
+* When `--mode` is omitted, the same popup shows a **resolution** drop-down
+  containing **all 67 progressive Wi-Fi Display modes** from the CEA, VESA and
+  HH tables. The five common modes come first (default `1920x1080p60 (16 Mbit/s)`):
   `1920x1080p60 (16 Mbit/s)`, `1920x1080p30 (10 Mbit/s)`,
-  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`.
-  If both choices are needed they appear together in one window.
-* `--mode` and `--sink` skip the corresponding popup entirely, so the tool can
-  still be scripted. If the popup cannot be shown (no `zenity`/GUI), a single
-  sink falls back to 1080p60 with a warning; multiple sinks require `--sink`.
+  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`;
+  then every other progressive mode ordered by pixel rate, including
+  `3840x2160`/`4096x2160` (4K, 24/25/30/50/60), `2560x1440` and `2560x1600`
+  (30/60), VESA modes and HH modes.
+  If both TV and resolution choices are needed they appear together in one window.
+* `--mode` accepts aliases (`1080p60`, `1080p30`, `720p60`, `720p30`, `480p60`,
+  `1440p60`, `1600p30`, `4k30`, `4k60`, ...) or exact labels like
+  `1920x1080p60`. `--mode` and `--sink` skip the corresponding popup entirely,
+  so the tool can still be scripted. If the popup cannot be shown
+  (no `zenity`/GUI), a single sink falls back to 1080p60 with a warning;
+  multiple sinks require `--sink`.
 
-Mode selection is intersected with the sink's M3 capability response;
-unsupported modes fail with the list of modes the sink advertises.
-Bitrate defaults per mode: 1080p60=16000, 1080p30=10000, 720p60=7000,
-720p30=4000, 480p60=2000 kbit/s (override with `--bitrate`).
+Mode selection is intersected with the sink's M3 capability response
+(CEA/VESA/HH bitmaps); unsupported modes fail with the list of modes the sink
+advertises. Interlaced CEA modes (720x480i60, 720x576i50, 1080i50/60) are not
+offered because the capture/encode pipeline is progressive-only.
+Bitrate defaults for the five common modes: 1080p60=16000, 1080p30=10000,
+720p60=7000, 720p30=4000, 480p60=2000 kbit/s; other modes use a
+bits-per-pixel heuristic capped at 20000 kbit/s (override with `--bitrate`).
+Fire TV advertises all CEA bits, VESA bits 0–27 and reserved bits 30–31, and
+all HH bits; the 4K and 2560×1440/1600 modes are implemented per the tables but
+have not yet been live-tested on the Fire TV.
 
 Stop with `Ctrl+C` (SIGINT) or SIGTERM; cleanup stops the media pipeline,
 closes the portal session, restores the audio sink, and deactivates/deletes the
@@ -116,6 +130,11 @@ temporary NetworkManager P2P profile.
   `intervideosrc` decouples `pipewiresrc` from the WFD output caps, then
   `videorate` + `videoscale add-borders=true` converts to the chosen mode
   (preserving the 16:10 aspect ratio inside 16:9, no stretching).
+* Black-flicker fix: `intervideosrc` defaults to injecting black frames after a
+  1 second buffer timeout, which caused occasional whole-screen black flashes
+  when capture briefly stalled. The pipeline now sets
+  `timeout=18446744073709551615` (disabled), and a regression unit test asserts
+  that value is present in the portal pipeline description.
 
 ## Measured offline on the target PC
 

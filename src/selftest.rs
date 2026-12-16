@@ -54,7 +54,7 @@ pub async fn run(seconds: u64) -> Result<()> {
     let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;
     let port = socket.local_addr()?.port();
     let cfg = PipelineConfig::test_pattern(
-        Mode::R720p60,
+        Mode::P720_60,
         true,
         UdpTarget {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -98,8 +98,8 @@ pub async fn run_capture(seconds: u64) -> Result<()> {
         .dup_fd_for_pipeline()
         .map_err(|e| anyhow!("could not duplicate portal PipeWire fd: {e}"))?;
     let cfg = PipelineConfig {
-        mode: Mode::R720p60,
-        bitrate_kbps: Mode::R720p60.default_bitrate_kbps(),
+        mode: Mode::P720_60,
+        bitrate_kbps: Mode::P720_60.default_bitrate_kbps(),
         audio_bitrate_bps: 128_000,
         source: PipelineSource::Portal {
             node_id,

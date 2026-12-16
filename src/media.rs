@@ -167,7 +167,7 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
         PipelineSource::Portal { node_id, fd, .. } => format!(
             "pipewiresrc name=vsrc path={node_id} fd={fd} do-timestamp=true ! \
              intervideosink name=vcap channel=screenshare-video async=false sync=false max-lateness=-1 \
-             intervideosrc name=vin channel=screenshare-video do-timestamp=false ! \
+             intervideosrc name=vin channel=screenshare-video do-timestamp=false timeout=18446744073709551615 ! \
              videorate ! \
              videoscale add-borders=true ! \
              video/x-raw,width={w},height={h},framerate={fps}/1 ! \
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn description_has_wfd_pids_and_expected_properties() {
         let cfg = PipelineConfig {
-            mode: Mode::R720p60,
+            mode: Mode::P720_60,
             bitrate_kbps: 7000,
             audio_bitrate_bps: 128_000,
             source: PipelineSource::TestPattern { with_audio: true },
@@ -482,10 +482,36 @@ mod tests {
         assert!(!desc.contains("x264enc"));
     }
 
+
+    #[test]
+    fn portal_description_disables_intervideo_black_timeout() {
+        let cfg = PipelineConfig {
+            mode: Mode::P1080_60,
+            bitrate_kbps: 16000,
+            audio_bitrate_bps: 128_000,
+            source: PipelineSource::Portal {
+                node_id: 42,
+                fd: 7,
+                audio_monitor: Some("screenshare_cast_1.monitor".into()),
+            },
+            target: UdpTarget {
+                host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port: 54321,
+            },
+            av_offset_ms: 0,
+        };
+        let desc = pipeline_description(&cfg);
+        assert!(desc.contains("timeout=18446744073709551615"), "{desc}");
+        assert!(desc.contains("videorate"));
+        assert!(desc.contains("videoscale add-borders=true"));
+        assert!(desc.contains("video/x-raw,width=1920,height=1080,framerate=60/1"));
+        assert!(desc.contains("pulsesrc name=asrc device=screenshare_cast_1.monitor"));
+    }
+
     #[test]
     fn description_omits_audio_when_disabled() {
         let cfg = PipelineConfig {
-            mode: Mode::R720p30,
+            mode: Mode::P720_30,
             bitrate_kbps: 4000,
             audio_bitrate_bps: 128_000,
             source: PipelineSource::TestPattern { with_audio: false },
@@ -628,7 +654,7 @@ mod tests {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("bind udp");
         let port = socket.local_addr().unwrap().port();
         let cfg = PipelineConfig::test_pattern(
-            Mode::R480p60,
+            Mode::P480_60,
             true,
             UdpTarget {
                 host: IpAddr::V4(Ipv4Addr::LOCALHOST),

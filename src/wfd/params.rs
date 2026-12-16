@@ -18,101 +18,248 @@ pub enum ParamsError {
     MissingVideoFormats,
     #[error("sink did not advertise AAC audio and audio is enabled; use --no-audio for video only")]
     NoAacAudio,
-    #[error("sink does not support requested mode {0}; supported CEA modes: {1}")]
+    #[error("sink does not support requested mode {0}; supported modes: {1}")]
     ModeUnsupported(Mode, String),
 }
 
-/// Video modes supported by this sender. Only CEA table entries are offered,
-/// because those are the modes defined as mandatory/common for Miracast
-/// sinks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    R480p60,
-    R720p30,
-    R720p60,
-    R1080p30,
-    R1080p60,
+/// WFD resolution table selection (Table 34/35/36 in the WFD spec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModeTable {
+    Cea,
+    Vesa,
+    Hh,
+}
+
+/// A Wi-Fi Display video mode: one bit in one of the CEA / VESA / HH
+/// resolution bitmaps advertised by the sink in its M3 capability response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mode {
+    pub table: ModeTable,
+    pub index: u8,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub interlaced: bool,
+}
+
+// CEA modes (WFD spec Table 34 plus the 4K entries 17..26 used by R2 sinks;
+// Fire TV advertises all bits of its CEA mask). Entries 2, 4, 9 and 14 are
+// interlaced; the media pipeline only produces progressive video, so the
+// picker and negotiation filters exclude them.
+const CEA_MODES: [(u32, u32, u32, bool); 27] = [
+    (640, 480, 60, false),    // 0
+    (720, 480, 60, false),    // 1
+    (720, 480, 60, true),     // 2 interlaced
+    (720, 576, 50, false),    // 3
+    (720, 576, 50, true),     // 4 interlaced
+    (1280, 720, 30, false),   // 5
+    (1280, 720, 60, false),   // 6
+    (1920, 1080, 30, false),  // 7
+    (1920, 1080, 60, false),  // 8
+    (1920, 1080, 60, true),   // 9 interlaced
+    (1280, 720, 25, false),   // 10
+    (1280, 720, 50, false),   // 11
+    (1920, 1080, 25, false),  // 12
+    (1920, 1080, 50, false),  // 13
+    (1920, 1080, 50, true),   // 14 interlaced
+    (1280, 720, 24, false),   // 15
+    (1920, 1080, 24, false),  // 16
+    (3840, 2160, 24, false),  // 17
+    (3840, 2160, 25, false),  // 18
+    (3840, 2160, 30, false),  // 19
+    (3840, 2160, 50, false),  // 20
+    (3840, 2160, 60, false),  // 21
+    (4096, 2160, 24, false),  // 22
+    (4096, 2160, 25, false),  // 23
+    (4096, 2160, 30, false),  // 24
+    (4096, 2160, 50, false),  // 25
+    (4096, 2160, 60, false),  // 26
+];
+
+// VESA modes: WFD Table 35 entries 0..28 (index 25 is 1680x1024p60 per the
+// specification), plus the higher VESA entries at bits 29..31 (2560x1440 /
+// 2560x1600) which some sinks/GND advertise in the same bitmap. Bit 32+
+// cannot be represented in the 32-bit VESA-Support field of M4.
+const VESA_MODES: [(u32, u32, u32, bool); 32] = [
+    (800, 600, 30, false),    // 0
+    (800, 600, 60, false),    // 1
+    (1024, 768, 30, false),   // 2
+    (1024, 768, 60, false),   // 3
+    (1152, 864, 30, false),   // 4
+    (1152, 864, 60, false),   // 5
+    (1280, 768, 30, false),   // 6
+    (1280, 768, 60, false),   // 7
+    (1280, 800, 30, false),   // 8
+    (1280, 800, 60, false),   // 9
+    (1360, 768, 30, false),   // 10
+    (1360, 768, 60, false),   // 11
+    (1366, 768, 30, false),   // 12
+    (1366, 768, 60, false),   // 13
+    (1280, 1024, 30, false),  // 14
+    (1280, 1024, 60, false),  // 15
+    (1400, 1050, 30, false),  // 16
+    (1400, 1050, 60, false),  // 17
+    (1440, 900, 30, false),   // 18
+    (1440, 900, 60, false),   // 19
+    (1600, 900, 30, false),   // 20
+    (1600, 900, 60, false),   // 21
+    (1600, 1200, 30, false),  // 22
+    (1600, 1200, 60, false),  // 23
+    (1680, 1024, 30, false),  // 24
+    (1680, 1024, 60, false),  // 25
+    (1680, 1050, 30, false),  // 26
+    (1680, 1050, 60, false),  // 27
+    (1920, 1200, 30, false),  // 28
+    (2560, 1440, 30, false),  // 29
+    (2560, 1440, 60, false),  // 30
+    (2560, 1600, 30, false),  // 31
+];
+
+// HH (handheld) modes, WFD Table 36.
+const HH_MODES: [(u32, u32, u32, bool); 12] = [
+    (800, 480, 30, false),   // 0
+    (800, 480, 60, false),   // 1
+    (854, 480, 30, false),   // 2
+    (854, 480, 60, false),   // 3
+    (864, 480, 30, false),   // 4
+    (864, 480, 60, false),   // 5
+    (640, 360, 30, false),   // 6
+    (640, 360, 60, false),   // 7
+    (960, 540, 30, false),   // 8
+    (960, 540, 60, false),   // 9
+    (848, 480, 30, false),   // 10
+    (848, 480, 60, false),   // 11
+];
+
+fn table_modes(table: ModeTable, defs: &[(u32, u32, u32, bool)]) -> Vec<Mode> {
+    defs.iter()
+        .enumerate()
+        .map(|(i, &(width, height, fps, interlaced))| Mode {
+            table,
+            index: i as u8,
+            width,
+            height,
+            fps,
+            interlaced,
+        })
+        .collect()
 }
 
 impl Mode {
-    pub const ALL: [Mode; 5] = [
-        Mode::R480p60,
-        Mode::R720p30,
-        Mode::R720p60,
-        Mode::R1080p30,
-        Mode::R1080p60,
-    ];
+    // Common mode constants used by the pipeline, tests and fallbacks.
+    pub const P480_60: Mode = Mode { table: ModeTable::Cea, index: 0, width: 640, height: 480, fps: 60, interlaced: false };
+    pub const P720_30: Mode = Mode { table: ModeTable::Cea, index: 5, width: 1280, height: 720, fps: 30, interlaced: false };
+    pub const P720_60: Mode = Mode { table: ModeTable::Cea, index: 6, width: 1280, height: 720, fps: 60, interlaced: false };
+    pub const P1080_30: Mode = Mode { table: ModeTable::Cea, index: 7, width: 1920, height: 1080, fps: 30, interlaced: false };
+    pub const P1080_60: Mode = Mode { table: ModeTable::Cea, index: 8, width: 1920, height: 1080, fps: 60, interlaced: false };
 
-    pub fn bit(self) -> u32 {
-        match self {
-            Mode::R480p60 => 1 << 0,
-            Mode::R720p30 => 1 << 5,
-            Mode::R720p60 => 1 << 6,
-            Mode::R1080p30 => 1 << 7,
-            Mode::R1080p60 => 1 << 8,
-        }
+    /// All table entries, including interlaced ones.
+    pub fn all_modes() -> Vec<Mode> {
+        let mut out = Vec::with_capacity(CEA_MODES.len() + VESA_MODES.len() + HH_MODES.len());
+        out.extend(table_modes(ModeTable::Cea, &CEA_MODES));
+        out.extend(table_modes(ModeTable::Vesa, &VESA_MODES));
+        out.extend(table_modes(ModeTable::Hh, &HH_MODES));
+        out
+    }
+
+    /// All progressive modes (what the media pipeline can encode).
+    pub fn all_progressive() -> Vec<Mode> {
+        Self::all_modes().into_iter().filter(|m| !m.interlaced).collect()
+    }
+
+    /// Bit value in the selected CEA/VESA/HH support bitmap.
+    pub fn table_bit(self) -> u32 {
+        1u32.checked_shl(self.index as u32).unwrap_or(0)
     }
 
     pub fn width(self) -> u32 {
-        match self {
-            Mode::R480p60 => 640,
-            Mode::R720p30 | Mode::R720p60 => 1280,
-            Mode::R1080p30 | Mode::R1080p60 => 1920,
-        }
+        self.width
     }
-
     pub fn height(self) -> u32 {
-        match self {
-            Mode::R480p60 => 480,
-            Mode::R720p30 | Mode::R720p60 => 720,
-            Mode::R1080p30 | Mode::R1080p60 => 1080,
-        }
+        self.height
     }
-
     pub fn fps(self) -> u32 {
-        match self {
-            Mode::R480p60 | Mode::R720p60 | Mode::R1080p60 => 60,
-            Mode::R720p30 | Mode::R1080p30 => 30,
+        self.fps
+    }
+    pub fn label(self) -> String {
+        if self.interlaced {
+            format!("{}x{}i{}", self.width, self.height, self.fps)
+        } else {
+            format!("{}x{}p{}", self.width, self.height, self.fps)
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::R480p60 => "640x480p60",
-            Mode::R720p30 => "1280x720p30",
-            Mode::R720p60 => "1280x720p60",
-            Mode::R1080p30 => "1920x1080p30",
-            Mode::R1080p60 => "1920x1080p60",
-        }
-    }
-
-    /// Default video bitrate in kbit/s for each mode.
+    /// Default video bitrate in kbit/s for a mode. The five common modes
+    /// keep their tuned values; every other mode uses a bits-per-pixel
+    /// heuristic capped at 20 Mbit/s for the Wi-Fi Direct link.
     pub fn default_bitrate_kbps(self) -> u32 {
-        match self {
-            Mode::R480p60 => 2000,
-            Mode::R720p30 => 4000,
-            Mode::R720p60 => 7000,
-            Mode::R1080p30 => 10000,
-            Mode::R1080p60 => 16000,
+        match (self.width, self.height, self.fps) {
+            (640, 480, 60) => 2000,
+            (1280, 720, 30) => 4000,
+            (1280, 720, 60) => 7000,
+            (1920, 1080, 30) => 10000,
+            (1920, 1080, 60) => 16000,
+            _ => {
+                let px_per_sec = self.width as f64 * self.height as f64 * self.fps as f64;
+                let kbps = (px_per_sec * 0.13 / 1000.0 / 500.0).round() * 500.0;
+                (kbps as u32).clamp(1500, 20000)
+            }
         }
     }
 
-    /// Parse CLI aliases such as `720p60` or `1080p30`.
-    pub fn from_cli(value: &str) -> Option<Mode> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "480p60" | "640x480p60" | "640x480" => Some(Mode::R480p60),
-            "720p30" | "1280x720p30" => Some(Mode::R720p30),
-            "720p60" | "720p" | "1280x720p60" | "1280x720" => Some(Mode::R720p60),
-            "1080p30" | "1920x1080p30" => Some(Mode::R1080p30),
-            "1080p60" | "1080p" | "1920x1080p60" | "1920x1080" => Some(Mode::R1080p60),
+    fn alias(value: &str) -> Option<Mode> {
+        let mode = |table, index| {
+            Self::all_modes()
+                .into_iter()
+                .find(|m| m.table == table && m.index == index)
+        };
+        match value {
+            "480p" | "480p60" | "640x480" => Some(Self::P480_60),
+            "720p" | "720p60" => Some(Self::P720_60),
+            "720p30" => Some(Self::P720_30),
+            "1080p" | "1080p60" => Some(Self::P1080_60),
+            "1080p30" => Some(Self::P1080_30),
+            "4k" | "4k60" | "2160p60" => mode(ModeTable::Cea, 21),
+            "4k30" | "2160p30" => mode(ModeTable::Cea, 19),
+            "4k24" | "2160p24" => mode(ModeTable::Cea, 17),
+            "4k25" | "2160p25" => mode(ModeTable::Cea, 18),
+            "4k50" | "2160p50" => mode(ModeTable::Cea, 20),
+            "1440p" | "1440p60" => mode(ModeTable::Vesa, 30),
+            "1440p30" => mode(ModeTable::Vesa, 29),
+            "1600p30" => mode(ModeTable::Vesa, 31),
             _ => None,
         }
+    }
+
+    /// Parse CLI mode names: exact labels like "1920x1080p60" or aliases
+    /// such as "1080p60", "4k30", "1440p60".
+    pub fn from_cli(value: &str) -> Option<Mode> {
+        let v = value.trim().to_ascii_lowercase();
+        if let Some(m) = Self::alias(&v) {
+            return Some(m);
+        }
+        let modes = Self::all_progressive();
+        if let Some(m) = modes.iter().find(|m| m.label().eq_ignore_ascii_case(&v)) {
+            return Some(*m);
+        }
+        // "WxH" without refresh rate: pick the highest refresh rate available.
+        if let Some((w, h)) = v.split_once('x') {
+            let w: u32 = w.parse().ok()?;
+            let h: u32 = h.parse().ok()?;
+            let mut matches: Vec<Mode> = modes
+                .into_iter()
+                .filter(|m| m.width == w && m.height == h)
+                .collect();
+            matches.sort_by_key(|m| m.fps);
+            return matches.last().copied();
+        }
+        None
     }
 }
 
 impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.label())
+        f.write_str(&self.label())
     }
 }
 
@@ -136,7 +283,12 @@ impl VideoCodec {
     }
 
     pub fn supports_mode(&self, mode: Mode) -> bool {
-        self.supports_constrained_baseline() && (self.cea_sup & mode.bit()) != 0
+        let bitmap = match mode.table {
+            ModeTable::Cea => self.cea_sup,
+            ModeTable::Vesa => self.vesa_sup,
+            ModeTable::Hh => self.hh_sup,
+        };
+        self.supports_constrained_baseline() && (bitmap & mode.table_bit()) != 0
     }
 
 }
@@ -379,7 +531,7 @@ impl SinkParams {
     /// Nested-list of supported CEA modes across all CBP-capable codecs.
     pub fn supported_modes(&self) -> Vec<Mode> {
         let mut out = Vec::new();
-        for mode in Mode::ALL {
+        for mode in Mode::all_progressive() {
             if self.video_codecs.iter().any(|c| c.supports_mode(mode)) && !out.contains(&mode) {
                 out.push(mode);
             }
@@ -456,13 +608,19 @@ impl SelectedFormats {
     /// two leading zero tokens Fire TV accepts, then the selected codec's
     /// static parameters.
     pub fn m4_video_descriptor(&self) -> String {
+        let bit = self.mode.table_bit();
+        let (cea, vesa, hh) = match self.mode.table {
+            ModeTable::Cea => (bit, 0u32, 0u32),
+            ModeTable::Vesa => (0u32, bit, 0u32),
+            ModeTable::Hh => (0u32, 0u32, bit),
+        };
         format!(
             "00 00 {:02X} {:02X} {:08X} {:08X} {:08X} {:02X} {:04X} 0000 {:02X} none none",
             0x01u32, // constrained baseline
             self.video.level,
-            self.mode.bit(),
-            0u32, // VESA
-            0u32, // HH
+            cea,
+            vesa,
+            hh,
             self.video.latency,
             self.video.min_slice_size,
             0u32, // frame rate control disabled
@@ -521,19 +679,19 @@ wfd_idr_request_capability: 1\r\n";
         assert_eq!(p.rtp_port0, 40000);
         assert_eq!(p.rtp_port1, 40001);
         assert_eq!(p.video_codecs.len(), 2);
-        assert!(p.video_codecs[0].supports_mode(Mode::R720p60));
-        assert!(p.video_codecs[0].supports_mode(Mode::R1080p30));
-        assert!(!p.video_codecs[0].supports_mode(Mode::R1080p60));
-        assert!(p.video_codecs[1].supports_mode(Mode::R480p60));
+        assert!(p.video_codecs[0].supports_mode(Mode::P720_60));
+        assert!(p.video_codecs[0].supports_mode(Mode::P1080_30));
+        assert!(!p.video_codecs[0].supports_mode(Mode::P1080_60));
+        assert!(p.video_codecs[1].supports_mode(Mode::P480_60));
         assert!(p.idr_request_capability);
-        assert_eq!(p.supported_modes(), vec![Mode::R480p60, Mode::R720p60, Mode::R1080p30]);
+        assert_eq!(p.supported_modes(), vec![Mode::P480_60, Mode::P720_60, Mode::P1080_30]);
     }
 
     #[test]
     fn selects_video_and_aac() {
         let p = SinkParams::parse(SINK_BODY).unwrap();
-        let sel = p.select(Mode::R720p60, true).unwrap();
-        assert_eq!(sel.mode, Mode::R720p60);
+        let sel = p.select(Mode::P720_60, true).unwrap();
+        assert_eq!(sel.mode, Mode::P720_60);
         assert_eq!(sel.video.level, 0x02);
         assert_eq!(sel.rtp_port0, 40000);
         assert_eq!(sel.rtp_port1, 40001);
@@ -543,7 +701,7 @@ wfd_idr_request_capability: 1\r\n";
     #[test]
     fn rejects_unsupported_mode_with_helpful_list() {
         let p = SinkParams::parse(SINK_BODY).unwrap();
-        let err = p.select(Mode::R1080p60, true).unwrap_err();
+        let err = p.select(Mode::P1080_60, true).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("1920x1080p60"), "{msg}");
         assert!(msg.contains("1280x720p60"), "{msg}");
@@ -552,7 +710,7 @@ wfd_idr_request_capability: 1\r\n";
     #[test]
     fn selects_without_audio_when_disabled() {
         let p = SinkParams::parse(SINK_BODY).unwrap();
-        let sel = p.select(Mode::R720p60, false).unwrap();
+        let sel = p.select(Mode::P720_60, false).unwrap();
         assert!(sel.audio.is_none());
         assert_eq!(sel.m4_audio_descriptor(), "none");
     }
@@ -560,7 +718,7 @@ wfd_idr_request_capability: 1\r\n";
     #[test]
     fn builds_m4_body_with_fire_tv_compatible_video_descriptor() {
         let p = SinkParams::parse(SINK_BODY).unwrap();
-        let sel = p.select(Mode::R720p60, true).unwrap();
+        let sel = p.select(Mode::P720_60, true).unwrap();
         assert_eq!(
             sel.m4_video_descriptor(),
             "00 00 01 02 00000040 00000000 00000000 00 0000 0000 00 none none"
@@ -589,14 +747,14 @@ wfd_audio_codecs: AAC 00000001 00\n";
         let p = SinkParams::parse(body).unwrap();
         assert_eq!(p.rtp_port0, 50000);
         assert_eq!(p.rtp_port1, 0);
-        assert!(p.video_codecs[0].supports_mode(Mode::R480p60));
+        assert!(p.video_codecs[0].supports_mode(Mode::P480_60));
     }
 
     #[test]
     fn rejects_secondary_only_sink() {
         let body = SINK_BODY.replace("unicast 40000 40001", "unicast 0 40001");
         let p = SinkParams::parse(&body).unwrap();
-        assert_eq!(p.select(Mode::R720p60, true).unwrap_err(), ParamsError::SecondarySinkOnly);
+        assert_eq!(p.select(Mode::P720_60, true).unwrap_err(), ParamsError::SecondarySinkOnly);
     }
 
     #[test]
@@ -610,7 +768,82 @@ wfd_audio_codecs: AAC 00000001 00\n";
     fn audio_requires_aac() {
         let body = SINK_BODY.replace("AAC 00000003 00, LPCM 0000000F 00", "LPCM 0000000F 00");
         let p = SinkParams::parse(&body).unwrap();
-        assert_eq!(p.select(Mode::R720p60, true).unwrap_err(), ParamsError::NoAacAudio);
-        assert!(p.select(Mode::R720p60, false).is_ok());
+        assert_eq!(p.select(Mode::P720_60, true).unwrap_err(), ParamsError::NoAacAudio);
+        assert!(p.select(Mode::P720_60, false).is_ok());
     }
+    #[test]
+    fn mode_tables_cover_all_progressive_standard_modes() {
+        let modes = Mode::all_progressive();
+        assert_eq!(Mode::all_modes().len(), 27 + 32 + 12);
+        assert_eq!(modes.len(), 67);
+        assert!(modes.iter().all(|m| !m.interlaced));
+        assert!(modes.iter().all(|m| m.index < 32));
+        let l = |s: &str| Mode::from_cli(s).unwrap();
+        assert_eq!(l("1080p60"), Mode::P1080_60);
+        assert_eq!(l("1920x1080p60"), Mode::P1080_60);
+        assert_eq!(l("4k30"), l("3840x2160p30"));
+        assert_eq!(l("4k60").index, 21);
+        assert_eq!(l("2560x1440p60").table, ModeTable::Vesa);
+        assert_eq!(l("2560x1600p30").index, 31);
+        assert_eq!(l("800x480p30").table, ModeTable::Hh);
+        assert_eq!(l("1920x1080"), Mode::P1080_60);
+        assert!(Mode::from_cli("bogus").is_none());
+        // Interlaced entries exist in the raw table but are not offered/parsed.
+        assert_eq!(Mode::all_modes().iter().filter(|m| m.interlaced).count(), 4);
+        assert!(Mode::from_cli("1920x1080i60").is_none());
+    }
+
+    #[test]
+    fn m4_descriptor_places_bits_in_the_right_table() {
+        let all_codec = VideoCodec {
+            profile: 0x01,
+            level: 0x01,
+            cea_sup: u32::MAX,
+            vesa_sup: u32::MAX,
+            hh_sup: u32::MAX,
+            latency: 0,
+            min_slice_size: 0,
+            max_slice_num: 1,
+            max_slice_size_ratio: 0,
+            frame_skipping_allowed: false,
+        };
+        let sink = SinkParams {
+            rtp_port0: 40000,
+            rtp_port1: 0,
+            video_codecs: vec![all_codec],
+            audio_codecs: vec![],
+            idr_request_capability: false,
+            has_rtp_ports: true,
+        };
+        let desc_for = |name: &str| {
+            let mode = Mode::from_cli(name).unwrap();
+            sink.select(mode, false).unwrap().m4_video_descriptor()
+        };
+        assert_eq!(
+            desc_for("1080p60"),
+            "00 00 01 01 00000100 00000000 00000000 00 0000 0000 00 none none"
+        );
+        assert_eq!(
+            desc_for("4k30"),
+            "00 00 01 01 00080000 00000000 00000000 00 0000 0000 00 none none"
+        );
+        assert_eq!(
+            desc_for("2560x1440p60"),
+            "00 00 01 01 00000000 40000000 00000000 00 0000 0000 00 none none"
+        );
+        assert_eq!(
+            desc_for("800x480p30"),
+            "00 00 01 01 00000000 00000000 00000001 00 0000 0000 00 none none"
+        );
+        let modes = sink.supported_modes();
+        assert_eq!(modes.len(), 67);
+        let b = |name: &str| sink.select(Mode::from_cli(name).unwrap(), false).unwrap().mode.default_bitrate_kbps();
+        assert_eq!(b("1080p60"), 16000);
+        assert_eq!(b("1080p30"), 10000);
+        assert_eq!(b("720p60"), 7000);
+        assert_eq!(b("4k60"), 20000);
+        assert_eq!(b("2560x1600p30"), 16000);
+        assert!(Mode::from_cli("640x360p30").unwrap().default_bitrate_kbps() >= 1500);
+    }
+
 }

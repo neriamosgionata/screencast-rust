@@ -9,17 +9,36 @@ use tracing::debug;
 use crate::nm::Peer;
 use crate::wfd::params::Mode;
 
-/// Resolution choices shown in the popup, highest quality first (default).
-pub const PICKER_MODES: [Mode; 5] = [
-    Mode::R1080p60,
-    Mode::R1080p30,
-    Mode::R720p60,
-    Mode::R720p30,
-    Mode::R480p60,
-];
-
 /// Default when no popup is available or `--mode` is omitted without a GUI.
-pub const FALLBACK_MODE: Mode = Mode::R1080p60;
+pub const FALLBACK_MODE: Mode = Mode::P1080_60;
+
+/// Resolution choices shown in the popup: the five common modes first
+/// (default 1080p60), then every other progressive WFD mode ordered from
+/// highest pixel rate to lowest.
+pub fn picker_modes() -> Vec<Mode> {
+    let preferred = [
+        Mode::P1080_60,
+        Mode::P1080_30,
+        Mode::P720_60,
+        Mode::P720_30,
+        Mode::P480_60,
+    ];
+    let mut out: Vec<Mode> = preferred.into_iter().collect();
+    let mut rest: Vec<Mode> = Mode::all_progressive()
+        .into_iter()
+        .filter(|m| !out.contains(m))
+        .collect();
+    rest.sort_by(|a, b| {
+        let pa = a.width as u64 * a.height as u64 * a.fps as u64;
+        let pb = b.width as u64 * b.height as u64 * b.fps as u64;
+        pb.cmp(&pa)
+            .then_with(|| b.width.cmp(&a.width))
+            .then_with(|| b.fps.cmp(&a.fps))
+            .then_with(|| a.label().cmp(&b.label()))
+    });
+    out.extend(rest);
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickOutcome {
@@ -86,7 +105,7 @@ pub fn build_args(
         args.push(format!("--combo-values={values}"));
     }
     if select_mode {
-        let values = PICKER_MODES
+        let values = picker_modes()
             .iter()
             .map(|m| mode_label(*m))
             .collect::<Vec<_>>()
@@ -117,9 +136,9 @@ pub fn parse_output(
     };
     let mode = if select_mode {
         let line = lines.get(idx)?;
-        let mode_labels: Vec<String> = PICKER_MODES.iter().map(|m| mode_label(*m)).collect();
-        let pos = mode_labels.iter().position(|l| l == line)?;
-        Some(PICKER_MODES[pos])
+        let modes = picker_modes();
+        let pos = modes.iter().position(|m| mode_label(*m) == *line)?;
+        Some(modes[pos])
     } else {
         None
     };
@@ -190,7 +209,7 @@ mod tests {
     fn labels_are_clean() {
         let p = peer("Fire TV | Amos\n", "2A:7B:11:05:FC:74");
         assert_eq!(peer_label(&p), "Fire TV   Amos (2A:7B:11:05:FC:74)");
-        assert_eq!(mode_label(Mode::R1080p60), "1920x1080p60 (16 Mbit/s)");
+        assert_eq!(mode_label(Mode::P1080_60), "1920x1080p60 (16 Mbit/s)");
     }
 
     #[test]
@@ -213,7 +232,7 @@ mod tests {
             picked,
             PickOutcome::Selected {
                 sink_index: Some(1),
-                mode: Some(Mode::R1080p30),
+                mode: Some(Mode::P1080_30),
             }
         );
     }
@@ -227,9 +246,31 @@ mod tests {
             picked,
             PickOutcome::Selected {
                 sink_index: None,
-                mode: Some(Mode::R1080p60),
+                mode: Some(Mode::P1080_60),
             }
         );
+    }
+
+    #[test]
+    fn offers_all_progressive_modes_without_duplicates() {
+        let modes = picker_modes();
+        assert_eq!(modes[0], Mode::P1080_60);
+        assert_eq!(modes.len(), Mode::all_progressive().len());
+        assert!(modes.iter().all(|m| !m.interlaced));
+        let mut labels: Vec<String> = modes.iter().map(|m| m.label()).collect();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(labels.len(), modes.len());
+        assert!(modes.contains(&Mode::P1080_60));
+        let uhd30 = Mode::from_cli("4k30").unwrap();
+        let uhd60 = Mode::from_cli("4k60").unwrap();
+        assert_eq!((uhd30.width, uhd30.height, uhd30.fps), (3840, 2160, 30));
+        assert_eq!((uhd60.width, uhd60.height, uhd60.fps), (3840, 2160, 60));
+        assert!(modes.contains(&uhd30));
+        assert!(modes.contains(&uhd60));
+        assert!(modes.contains(&Mode::from_cli("1440p60").unwrap()));
+        assert!(modes.contains(&Mode::from_cli("1600p30").unwrap()));
+        assert_eq!(picker_modes().len(), 67);
     }
 
     #[test]

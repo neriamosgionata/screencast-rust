@@ -701,7 +701,7 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
         let (server_stream, _) = listener.accept().await.unwrap();
         let client = FakeSink::new(connect.await.unwrap());
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(serve_wfd_session(server_stream, Mode::R720p60, true, tx));
+        tokio::spawn(serve_wfd_session(server_stream, Mode::P720_60, true, tx));
         (client, rx)
     }
 
@@ -774,7 +774,7 @@ wfd_audio_codecs: AAC 00000003 00, LPCM 0000000F 00\r\n";
                 assert_eq!(info.sink_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
                 assert_eq!(info.local_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
                 assert_eq!(info.rtp_port, 40000);
-                assert_eq!(info.selected.mode, Mode::R720p60);
+                assert_eq!(info.selected.mode, Mode::P720_60);
                 assert!(info.selected.audio.is_some());
             }
             other => panic!("expected Play event, got {other:?}"),
