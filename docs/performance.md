@@ -18,7 +18,7 @@ On a synthetic capture-to-1080p60 chain (2560×1600 BGRx@60 → videorate → ca
 The portal pipeline now lets **VA-API VPP do scaling, aspect-preserving borders and colour conversion on the GPU**:
 
 ```
-pipewiresrc -> intervideosink/src -> videorate
+pipewiresrc (DMA-BUF) -> videorate
   -> vapostproc add-borders=true
   -> video/x-raw(memory:VAMemory),format=NV12,width=W,height=H,framerate=F/1
   -> queue (leaky, 2 buffers) -> vah264enc -> h264parse -> ...
@@ -40,9 +40,18 @@ Repeated runs of the same synthetic workload, measuring the process's own CPU ti
 
 CPU usage dropped **~45–50%**; scaling work moved to the otherwise idle iGPU for a few percent extra iGPU busy. The synthetic `videotestsrc` generation itself is a large part of the remaining CPU in this benchmark (the live capture source is Mutter via PipeWire, not a software test-pattern generator). `card0` busy in samples was background GPU load from other desktop processes, not this app.
 
-## Black-flicker fix
+## Capture path: black-flicker and fullscreen-freeze fixes
 
-`intervideosrc` has a `timeout` property (default `1000000000` ns = 1 s) after which it starts outputting black frames. Brief capture stalls therefore produced occasional whole-screen black flashes. The pipeline now sets `timeout=18446744073709551615` (disabled) on `intervideosrc`; a unit test asserts the value in the portal pipeline description.
+The original pipeline used `intervideosink`/`intervideosrc` to bridge the portal node into `videorate`; `intervideosrc`'s default timeout (1 s) injected black frames during capture stalls and caused occasional whole-screen black flashes. The pipeline now captures **DMA-BUF directly**:
+
+```
+pipewiresrc -> capsfilter(DMA-BUF caps from vapostproc) -> videorate
+  -> vapostproc add-borders=true -> VAMemory NV12 -> queue -> vah264enc
+```
+
+The capsfilter is populated at build time from `vapostproc`'s sink template DMA-BUF caps (`format=DMA_DRM` plus `drm-format` modifiers); this is needed because `pipewiresrc` rejects a bare `memory:DMABuf` filter and keeps the modifier list portable across GPU drivers.
+
+This removes the inter-video pair (and its black-frame timeout) and fixes the fullscreen freeze caused by Ubuntu 26.04's mutter 50.1 SHM screencast bug: with an SHM `pipewiresrc`, a fullscreen video handed to direct scanout stops producing frames (the TV shows the last frame while audio continues) until compositing resumes (e.g. moving the mouse). DMA-BUF consumers are unaffected. It also avoids a full-screen shared-memory copy before GPU processing: live 1080p60 profiling with the DMA-BUF pipeline measured **~13% of one core** (down from ~30–32% with the SHM/intervideo path), ~29% iGPU busy, ~133 MB RSS, ~60 fps and ~16.7 Mbit/s RTP. Unit tests assert the portal pipeline uses `capsfilter name=dmafilter` and no `intervideosink`/`intervideosrc`, and that `vapostproc` exposes negotiable DMA-BUF caps.
 
 ## Network optimization
 
@@ -81,7 +90,7 @@ The pacer was therefore removed: `udpsink` is back to `sync=false async=false` (
 - Real cast verified live against a Fire TV (stock Fire TV Stick in Display Mirroring mode): NetworkManager P2P activation, GNOME portal capture, automatic audio routing, full WFD RTSP M1–M7 handshake and M16 keep-alives (sink answered 200 OK), streaming at **720p60 ~7.4 Mbit/s** and **1080p60 ~16.6 Mbit/s**, both at ~60.0 video fps and ~46.8 AAC fps without stalling; the 1080p60 session ran >4 minutes continuously.
 - Ctrl+C/SIGINT cleanup verified live: pipeline stopped, portal session closed, default audio sink restored, temporary cast sink unloaded, P2P connection deactivated, no temp profile/sink/interface left behind.
 - Measured on the 720p60 live session before the optimizations: ~48.8% of one core, RSS ~148 MB, 20 threads.
-- Capture path note: the GNOME portal node was natively 2560×1600 BGRx up to 165 Hz on the test laptop; `intervideosink`/`intervideosrc` decoupled it from the WFD output caps.
+- Capture path note: the GNOME portal node was natively 2560×1600 BGRx up to 165 Hz on the test laptop; `pipewiresrc` now takes DMA-BUF frames and `videorate`/`vapostproc` adapt them to the WFD output caps.
 
 ### Offline / synthetic checks (current build)
 

@@ -15,7 +15,7 @@ Rust control plane (src/session.rs):
   -> media start on PLAY -> supervision/stats -> cleanup on stop/error/signal
                                                             |
 Media pipeline (GStreamer, driven from Rust; src/media.rs):
-  pipewiresrc -> intervideosink/src -> videorate
+  pipewiresrc (DMA-BUF) -> videorate
     -> vapostproc add-borders=true (GPU scale + letterbox + CSC)
     -> video/x-raw(memory:VAMemory),format=NV12,width=W,height=H,framerate=F/1
     -> queue (leaky, 2 buffers) -> vah264enc (VA-API, CBR, 1 s GOP, one slice,
@@ -32,7 +32,7 @@ Key design choices:
 
 - One live pipeline clock; A/V sync relies on MPEG-TS PTS/PCR and the TV as the presentation clock. No RTP retransmission/NACK (not in WFD) and no latency-hiding 500 ms pipeline budget.
 - Hardware H.264 only. If `vah264enc`/VA-API is missing the app fails preflight; there is no silent software fallback.
-- `intervideosink`/`intervideosrc` decouple the GNOME portal PipeWire node's native format/resolution/framerate (e.g. 2560×1600 BGRx at up to 165 Hz on the test laptop) from the WFD output caps. `videorate` normalises to the chosen fps; `vapostproc` performs scaling, aspect-preserving borders and colour conversion on the GPU into VA memory; `vah264enc` consumes that without a CPU `videoscale` pass.
+- `pipewiresrc` captures the GNOME portal node directly as DMA-BUF (`video/x-raw(memory:DMABuf)`). This avoids the Mutter 50.1 SHM screencast bug where a fullscreen window handed to direct scanout stops delivering frames until compositing resumes (e.g. mouse movement); DMA-BUF consumers are unaffected. It also avoids a full-screen SHM copy. `videorate` normalises the native framerate to the chosen fps while passing DMA-BUF buffers by reference; `vapostproc` imports the DMA-BUF, performs scaling, aspect-preserving borders and colour conversion on the GPU into VA memory; `vah264enc` consumes that without a CPU `videoscale` pass.
 - Encoding settings: CBR, 1-second GOP (`key-int-max=fps`), constrained baseline profile, 1 reference frame, no B-frames, 1 slice, CABAC/8x8 disabled, `qos=true`.
 
 ## Components
@@ -111,9 +111,10 @@ The RTSP listener binds `0.0.0.0:7236` before P2P activation so the sink can con
 
 ## Media pipeline details
 
-- Video: `pipewiresrc name=vsrc path=<node> fd=<dup_fd> do-timestamp=true ! intervideosink name=vcap channel=screenshare-video async=false sync=false max-lateness=-1`, then `intervideosrc name=vin channel=screenshare-video do-timestamp=false timeout=18446744073709551615 ! videorate ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width=W,height=H,framerate=F/1 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! vah264enc name=venc ...`.
-  - `intervideosrc`'s default timeout is 1 s and injects black frames when no buffer arrives; it is set to `u64::MAX` to disable black-frame injection (fix for occasional whole-screen black flicker).
-  - `vapostproc add-borders=true` performs GPU scaling, aspect-preserving black borders (16:10 desktop in 16:9 mode without stretching) and colour conversion into VA memory; the explicit VAMemory NV12 caps keep the encoder zero-copy.
+- Video: `pipewiresrc name=vsrc path=<node> fd=<dup_fd> do-timestamp=true ! capsfilter name=dmafilter ! videorate ! vapostproc add-borders=true ! video/x-raw(memory:VAMemory),format=NV12,width=W,height=H,framerate=F/1 ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! vah264enc name=venc ...`.
+  - `dmafilter` is populated in `MediaPipeline::build` with the DMA-BUF caps (`format=DMA_DRM` + `drm-format` modifier list) from `vapostproc`'s sink pad template on the current GPU. A bare `video/x-raw(memory:DMABuf)` filter is rejected by pipewiresrc's caps sanitizer; querying `vapostproc` keeps modifiers portable across AMD/Intel drivers. This forces DMA-BUF buffers from the portal/Mutter stream. On Ubuntu 26.04 with mutter 50.1, SHM screencast streams stop receiving frames while a fullscreen window is direct-scanned-out; DMA-BUF streams keep updating. This also removes the old `intervideosink`/`intervideosrc` pair and its 1-second black-frame timeout/black-flicker failure mode.
+  - `videorate` works on DMA-BUF references (no frame copy) and normalises the portal's native framerate to the WFD mode fps.
+  - `vapostproc add-borders=true` imports the DMA-BUF, performs GPU scaling, aspect-preserving black borders (16:10 desktop in 16:9 mode without stretching) and colour conversion into VA memory; the explicit VAMemory NV12 caps keep the encoder zero-copy.
 - Audio: `pulsesrc name=asrc device=<cast_sink>.monitor do-timestamp=true client-name=screenshare ! audioresample ! audioconvert ! avenc_aac name=aenc bitrate=128000 ! audio/mpeg,channels=2,rate=48000 ! queue name=amuxq max-size-buffers=64 max-size-bytes=0 max-size-time=150000000 ! mux.sink_4352`.
 - Test pattern source (`--test-pattern` / `selftest`) uses `videotestsrc` NV12 → queue → encoder and `audiotestsrc` → AAC instead of portal/pulse capture.
 - Mux/transport: `mpegtsmux name=mux alignment=7 ! queue name=payq max-size-buffers=16 max-size-bytes=0 max-size-time=0 ! rtpmp2tpay name=pay ssrc=1 pt=33 perfect-rtptime=false timestamp-offset=0 seqnum-offset=0 mtu=1400 auto-header-extension=false ! udpsink name=usink host=<sink_ip> port=<rtp_port> sync=false async=false qos-dscp=34`.

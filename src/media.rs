@@ -110,14 +110,11 @@ pub fn required_elements(test_pattern: bool, with_audio: bool) -> Vec<&'static s
         elements.push("videotestsrc");
     } else {
         elements.push("pipewiresrc");
-        // pipewiresrc negotiates the portal node's native format/size; the
-        // inter-video pair decouples it from our output caps, then videorate
-        // and videoscale convert to the negotiated WFD mode.
-        elements.push("intervideosink");
-        elements.push("intervideosrc");
+        elements.push("capsfilter");
         elements.push("videorate");
         // Scaling + aspect-preserving borders + colour conversion are done on
         // the GPU by vapostproc (VA-API VPP), avoiding a CPU videoscale pass.
+        // pipewiresrc receives DMA-BUF frames directly from Mutter.
         elements.push("vapostproc");
     }
     if with_audio {
@@ -151,6 +148,30 @@ fn encoder_properties(cfg: &PipelineConfig) -> String {
     )
 }
 
+/// DMA-BUF caps accepted by `vapostproc` on the current GPU/VA driver.
+/// `pipewiresrc` needs explicit `format`/`drm-format` in its downstream caps
+/// to negotiate DMA-BUF instead of SHM with Mutter; querying the postprocessor
+/// template keeps modifiers/formats portable across AMD/Intel drivers.
+fn dmabuf_filter_caps() -> Result<gst::Caps, MediaError> {
+    let factory = gst::ElementFactory::find("vapostproc")
+        .ok_or_else(|| MediaError::MissingElements("vapostproc".to_string()))?;
+    let dmabuf = gst::Caps::builder("video/x-raw")
+        .features(["memory:DMABuf"])
+        .build();
+    let caps = factory
+        .static_pad_templates()
+        .into_iter()
+        .filter(|t| t.direction() == gst::PadDirection::Sink)
+        .find_map(|t| {
+            let inter = t.caps().intersect(&dmabuf);
+            (!inter.is_empty()).then_some(inter)
+        })
+        .ok_or_else(|| {
+            MediaError::Runtime("vapostproc has no negotiated DMA-BUF sink caps".to_string())
+        })?;
+    Ok(caps)
+}
+
 /// Build the gst-launch style pipeline description. Exposed for unit tests.
 pub fn pipeline_description(cfg: &PipelineConfig) -> String {
     let mode = cfg.mode;
@@ -166,9 +187,17 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
 
     let video_chain = match &cfg.source {
         PipelineSource::Portal { node_id, fd, .. } => format!(
+            // DMA-BUF capture: Mutter 50.1's SHM screencast stream freezes
+            // during fullscreen direct scanout (the stream gets no frames until
+            // compositing resumes, e.g. mouse movement); DMA-BUF streams keep
+            // updating. It also avoids the SHM copy before GPU processing.
+            // `dmafilter` receives the runtime DMA-BUF caps supported by
+            // vapostproc on this GPU (built in MediaPipeline::build) because
+            // pipewiresrc requires explicit format/drm-format caps to offer
+            // DMA-BUF (a bare memory:DMABuf filter is rejected by its caps
+            // sanitizer).
             "pipewiresrc name=vsrc path={node_id} fd={fd} do-timestamp=true ! \
-             intervideosink name=vcap channel=screenshare-video async=false sync=false max-lateness=-1 \
-             intervideosrc name=vin channel=screenshare-video do-timestamp=false timeout=18446744073709551615 ! \
+             capsfilter name=dmafilter ! \
              videorate ! \
              vapostproc add-borders=true ! \
              video/x-raw(memory:VAMemory),format=NV12,width={w},height={h},framerate={fps}/1 ! \
@@ -286,6 +315,10 @@ impl MediaPipeline {
         let bus = pipeline
             .bus()
             .ok_or_else(|| MediaError::MissingPart("pipeline bus".to_string()))?;
+
+        if let Some(filter) = pipeline.by_name("dmafilter") {
+            filter.set_property("caps", &dmabuf_filter_caps()?);
+        }
 
         let counters = Arc::new(Counters::default());
 
@@ -495,7 +528,7 @@ mod tests {
 
 
     #[test]
-    fn portal_description_disables_intervideo_black_timeout() {
+    fn portal_description_uses_dmabuf_capture_without_intervideo() {
         let cfg = PipelineConfig {
             mode: Mode::P1080_60,
             bitrate_kbps: 16000,
@@ -512,7 +545,12 @@ mod tests {
             av_offset_ms: 0,
         };
         let desc = pipeline_description(&cfg);
-        assert!(desc.contains("timeout=18446744073709551615"), "{desc}");
+        // DMA-BUF capture avoids the Mutter SHM direct-scanout freeze and
+        // keeps the capture path copy-free.
+        assert!(desc.contains("pipewiresrc name=vsrc path=42 fd=7 do-timestamp=true"));
+        assert!(desc.contains("capsfilter name=dmafilter"));
+        assert!(!desc.contains("intervideosink"));
+        assert!(!desc.contains("intervideosrc"));
         assert!(desc.contains("videorate"));
         // Scaling/CSC must happen on the GPU (vapostproc), not CPU videoscale.
         assert!(desc.contains("vapostproc add-borders=true"));
@@ -521,6 +559,16 @@ mod tests {
             "video/x-raw(memory:VAMemory),format=NV12,width=1920,height=1080,framerate=60/1"
         ));
         assert!(desc.contains("pulsesrc name=asrc device=screenshare_cast_1.monitor"));
+    }
+
+    #[test]
+    fn dmabuf_filter_caps_are_explicit_and_negotiable() {
+        ensure_init().expect("gst init");
+        let caps = dmabuf_filter_caps().expect("vapostproc DMA-BUF caps");
+        let text = caps.to_string();
+        assert!(text.contains("memory:DMABuf"), "{text}");
+        assert!(text.contains("DMA_DRM"), "{text}");
+        assert!(text.contains("drm-format"), "{text}");
     }
 
     #[test]

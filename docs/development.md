@@ -18,7 +18,7 @@ System packages (Ubuntu names):
 - `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev` (build-time headers for `gstreamer-rs`; glib/gio/etc. come in as dependencies)
 - Runtime tools: GStreamer 1.28 plugins providing the elements below, PipeWire + `pipewire-pulse`, `pactl`, `zenity`, NetworkManager + `wpa_supplicant` with P2P/WFD support.
 
-Required GStreamer runtime elements for live casting: `pipewiresrc`, `intervideosink`, `intervideosrc`, `videorate`, `vapostproc`, `vah264enc`, `h264parse`, `pulsesrc`, `audioresample`, `audioconvert`, `avenc_aac`, `mpegtsmux`, `rtpmp2tpay`, `udpsink`. Self-tests additionally use `videotestsrc` and `audiotestsrc`. `screenshare doctor` reports any missing element.
+Required GStreamer runtime elements for live casting: `pipewiresrc`, `videorate`, `vapostproc`, `vah264enc`, `h264parse`, `pulsesrc`, `audioresample`, `audioconvert`, `avenc_aac`, `mpegtsmux`, `rtpmp2tpay`, `udpsink`. Self-tests additionally use `videotestsrc` and `audiotestsrc`. `screenshare doctor` reports any missing element.
 
 ```bash
 cargo build            # debug
@@ -46,7 +46,7 @@ Test coverage (`cargo test`):
 - `rtsp_server`: full fake-sink handshake — M1/M2, M3 capability event + oneshot selection, M4/M5, SETUP/PLAY, IDR request, TEARDOWN; M2-before-M1-response ordering; M4 error status; sink disconnect during handshake/streaming; transport port parsing variants; session id format.
 - `picker`: recommended mode logic (exact screen match, non-exact fallback, no screen info), TV-filtered ordering, zenity args/labels with `(recommended)`, parsing marked/unmarked selections, sink picker parsing.
 - `caps_cache`: key normalization and cached capability parsing/selection.
-- `media`: pipeline description checks (WFD PIDs, alignment, key encoder properties, immediate `udpsink` delivery without `max-bitrate` pacing, `mtu=1400`, no header extensions, QoS DSCP, GPU `vapostproc` caps/no `videoscale`, intervideosrc timeout) and a loopback integration test that runs synthetic H.264/AAC to a local UDP socket and validates RTP PT 33, ≤7 TS packets/datagram, PIDs 0x1011/0x1100, monotonic PCR/video PTS/audio PTS and zero sequence gaps.
+- `media`: pipeline description checks (WFD PIDs, alignment, key encoder properties, immediate `udpsink` delivery without `max-bitrate` pacing, `mtu=1400`, no header extensions, QoS DSCP, DMA-BUF portal capture with no inter-video elements, GPU `vapostproc` caps/no `videoscale`) and a loopback integration test that runs synthetic H.264/AAC to a local UDP socket and validates RTP PT 33, ≤7 TS packets/datagram, PIDs 0x1011/0x1100, monotonic PCR/video PTS/audio PTS and zero sequence gaps.
 - `selftest` validator: offline synthetic pipeline test.
 
 ## Source layout
@@ -74,7 +74,7 @@ See [Architecture](architecture.md) for module contracts and protocol details, a
 - Hidden diagnostic flag: `--test-pattern` casts synthetic video/audio instead of the portal capture (no portal dialog/audio routing).
 - TV capability cache: `$XDG_CACHE_HOME/screenshare/tv_caps.json` or `~/.cache/screenshare/tv_caps.json`. Deleting it forces a live M3 capability pickup on the next cast.
 - Test/benchmark helper scripts are not part of the repo; measurements in [Performance](performance.md) were taken by launching GStreamer pipelines with `gst-launch-1.0` and sampling process CPU ticks (`/proc/<pid>/task/*/stat`) and `gpu_busy_percent`.
-- Hidden pitfalls handled by tests: NetworkManager D-Bus property is `WfdIEs` (not `WfdIes`); `intervideosrc` timeout default injects black frames after 1 s unless set to `u64::MAX`; Fire TV M3 masks set reserved high bits that must not be interpreted as 4K/2560 modes; `udpsink sync=true max-bitrate=...` paces every byte at the cap and queues large keyframe bursts (do not use it for this low-latency live stream); an aged-out NetworkManager P2P peer object must be re-resolved by MAC before connecting after waiting on portal/popup dialogs.
+- Hidden pitfalls handled by tests: NetworkManager D-Bus property is `WfdIEs` (not `WfdIes`); Fire TV M3 masks set reserved high bits that must not be interpreted as 4K/2560 modes; `udpsink sync=true max-bitrate=...` paces every byte at the cap and queues large keyframe bursts (do not use it for this low-latency live stream); the GNOME portal capture must negotiate `memory:DMABuf` because Mutter 50.1 SHM screencast stalls during fullscreen direct scanout; an aged-out NetworkManager P2P peer object must be re-resolved by MAC before connecting after waiting on portal/popup dialogs.
 
 ## Git
 

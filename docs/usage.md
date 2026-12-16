@@ -5,7 +5,7 @@
 - **Linux with GNOME Wayland** and `xdg-desktop-portal` ScreenCast support (tested on Ubuntu 26.04, portal v5).
 - **PipeWire** with `pipewire-pulse` and the `pactl` command.
 - **NetworkManager-managed Wi-Fi with P2P support** and `wpa_supplicant` built with `CONFIG_P2P` / Wi-Fi Display support. Tested with a MediaTek MT7922, NetworkManager 1.54.3 and wpa_supplicant 2.11.
-- **GStreamer 1.28** with these elements: `pipewiresrc`, `intervideosink`, `intervideosrc`, `videorate`, `vapostproc`, `vah264enc`, `h264parse`, `pulsesrc`, `audioresample`, `audioconvert`, `avenc_aac`, `mpegtsmux`, `rtpmp2tpay`, `udpsink`. The offline self-tests additionally use `videotestsrc` and `audiotestsrc`.
+- **GStreamer 1.28** with these elements: `pipewiresrc`, `videorate`, `vapostproc`, `vah264enc`, `h264parse`, `pulsesrc`, `audioresample`, `audioconvert`, `avenc_aac`, `mpegtsmux`, `rtpmp2tpay`, `udpsink`. The offline self-tests additionally use `videotestsrc` and `audiotestsrc`.
 - **VA-API H.264 hardware encoding** (`vah264enc`). Software encoding is not used.
 - **Fire TV** in Display Mirroring mode: **Settings → Display & Sounds → Enable Display Mirroring** (or hold **Home → Mirroring**). Leave that waiting screen open while connecting.
 - **`zenity`** for the TV and resolution popups. It is preinstalled on Ubuntu.

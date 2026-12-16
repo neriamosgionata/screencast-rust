@@ -66,10 +66,11 @@ The app waits up to 60 seconds for the TV to connect to TCP port 7236 on the Wi-
 - Try a lower load mode/bitrate, e.g. `--mode 720p30` or `--mode 1080p60 --bitrate 12000`.
 - RTP packets are sent immediately with minimal overhead (7 MPEG-TS packets per RTP datagram, no RTP extensions, DSCP AF41 marking). Sender-side byte pacing was removed because it delayed the 1-second keyframe burst and caused deterministic periodic lag spikes for both video and audio.
 
-## Black flicker or black screen
+## Black flicker, frozen picture or black screen
 
-- A brief whole-screen black flash was traced to `intervideosrc`'s default 1-second timeout injecting black frames on capture stalls. The pipeline disables it (`timeout=18446744073709551615`) and a unit test asserts this. Make sure you are running a freshly built binary.
+- The pipeline captures with DMA-BUF (`pipewiresrc ! video/x-raw(memory:DMABuf) ! videorate ! vapostproc ...`). This fixes two capture-path problems: the old `intervideosrc` black-frame timeout (brief whole-screen black flashes) and Ubuntu 26.04/mutter 50.1's SHM screencast bug where fullscreen video freezes the TV picture while audio continues until the mouse moves. Make sure you are running a freshly built binary.
 - Protected/DRM video may render black on the TV even while the rest of the desktop works; the app does not bypass content protection.
+- Isolated brief blocky artifacts can happen if a Wi-Fi Direct UDP packet is lost, since Miracast/WFD has no retransmission; they should clear at the next keyframe (within about a second). If they are frequent, see [Stutter or instability](#stutter-or-instability) and try lowering bitrate/mode or reducing Wi-Fi interference.
 
 ## Stopping and cleanup
 
