@@ -14,7 +14,7 @@ use crate::audio::AudioRouting;
 use crate::caps_cache;
 use crate::media::{self, MediaPipeline, PipelineConfig, PipelineSource, UdpTarget};
 use crate::nm::{self, Peer, P2pDevice};
-use crate::picker::{self, PickOutcome};
+use crate::picker::{self, PickOutcome, PickerRequest};
 use crate::portal::PortalSession;
 use crate::rtsp_server::{self, WfdEvent};
 use crate::wfd::params::{Mode, SelectedFormats, SinkParams};
@@ -171,12 +171,15 @@ async fn run_cast_inner(
         PeerSelection::Multiple(peers) => (peers, true),
     };
     let peer = if select_sink {
-        let outcome = match with_shutdown(
-            picker::pick(&candidates, true, None, None),
-            shutdown,
-        )
-        .await
-        {
+        let req = PickerRequest {
+            peers: &candidates,
+            select_sink: true,
+            modes: None,
+            recommended: None,
+            target_name: None,
+            screen_size: None,
+        };
+        let outcome = match with_shutdown(picker::pick(&req), shutdown).await {
             CancelOr::Cancelled => {
                 info!("cancelled while choosing a sink");
                 return Ok(());
@@ -214,6 +217,29 @@ async fn run_cast_inner(
         peer.role_label()
     );
 
+    // ---- capture preparation (portal dialog) ----
+    if !opts.test_pattern {
+        info!("requesting screen capture permission (approve the GNOME screen share dialog)...");
+        let portal = match with_shutdown(PortalSession::start(), shutdown).await {
+            CancelOr::Cancelled => {
+                info!("cancelled while waiting for screen capture permission");
+                return Ok(());
+            }
+            CancelOr::Done(res) => res.map_err(|e| anyhow!("screen capture portal failed: {e}"))?,
+        };
+        cleanup.portal = Some(portal);
+    }
+
+    // Actual pixel resolution of the monitor selected for capture (from the
+    // portal stream properties); used to mark the recommended resolution.
+    let screen_size: Option<(u32, u32)> = cleanup
+        .portal
+        .as_ref()
+        .and_then(|p| p.stream_size());
+    if let Some((w, h)) = screen_size {
+        info!("PC screen resolution for capture: {w}x{h}");
+    }
+
     // ---- resolution selection from cached TV capabilities (if known) ----
     // If this TV's M3 capabilities were seen before, show the TV-supported
     // resolution popup now so the live handshake stays fast. Otherwise the
@@ -223,7 +249,7 @@ async fn run_cast_inner(
         if let Some(cached_params) = caps_cache::load(&peer.hw_address) {
             let supported = cached_params.supported_modes();
             if !supported.is_empty() {
-                match pick_mode_popup(&supported, &peer, shutdown).await? {
+                match pick_mode_popup(&supported, &peer, screen_size, shutdown).await? {
                     Some(mode) => {
                         info!(mode = %mode, "selected stream mode from cached TV capabilities");
                         requested_mode = Some(mode);
@@ -240,19 +266,6 @@ async fn run_cast_inner(
                 "no cached TV capabilities yet; resolution will be chosen after M3"
             );
         }
-    }
-
-    // ---- capture preparation (portal dialog) ----
-    if !opts.test_pattern {
-        info!("requesting screen capture permission (approve the GNOME screen share dialog)...");
-        let portal = match with_shutdown(PortalSession::start(), shutdown).await {
-            CancelOr::Cancelled => {
-                info!("cancelled while waiting for screen capture permission");
-                return Ok(());
-            }
-            CancelOr::Done(res) => res.map_err(|e| anyhow!("screen capture portal failed: {e}"))?,
-        };
-        cleanup.portal = Some(portal);
     }
 
     // ---- audio routing (after the dialog so local audio is not silent while waiting) ----
@@ -329,6 +342,7 @@ async fn run_cast_inner(
                             opts.audio,
                             &params,
                             &peer,
+                            screen_size,
                             shutdown,
                         )
                         .await
@@ -465,29 +479,37 @@ async fn run_cast_inner(
 }
 
 /// Show the resolution popup offering only the TV-supported modes, in
-/// picker order. Returns the chosen mode, or `Ok(None)` if cancelled. When
-/// no GUI picker is available, falls back to the best TV-supported mode.
+/// picker order, with the mode matching the current PC screen resolution at
+/// the top marked "(recommended)". Returns the chosen mode, or `Ok(None)` if
+/// cancelled. When no GUI picker is available, falls back to the recommended
+/// (best TV-supported) mode.
 async fn pick_mode_popup(
     supported: &[Mode],
     peer: &Peer,
+    screen_size: Option<(u32, u32)>,
     shutdown: &mut ShutdownFuture,
 ) -> Result<Option<Mode>> {
-    let ordered = picker::modes_for_tv(supported);
+    let recommended = picker::recommended_for(supported, screen_size);
+    let ordered = picker::modes_for_tv(supported, recommended);
     if ordered.is_empty() {
         bail!("the Fire TV advertised no supported progressive H.264 baseline video modes");
     }
+    info!(
+        supported = supported.len(),
+        recommended = ?recommended,
+        screen = ?screen_size,
+        "showing TV-supported resolution picker"
+    );
     let target_name = display_peer_name(peer).to_string();
-    let outcome = match with_shutdown(
-        picker::pick(
-            std::slice::from_ref(peer),
-            false,
-            Some(&ordered),
-            Some(&target_name),
-        ),
-        shutdown,
-    )
-    .await
-    {
+    let req = PickerRequest {
+        peers: std::slice::from_ref(peer),
+        select_sink: false,
+        modes: Some(&ordered),
+        recommended,
+        target_name: Some(&target_name),
+        screen_size,
+    };
+    let outcome = match with_shutdown(picker::pick(&req), shutdown).await {
         CancelOr::Cancelled => {
             info!("cancelled while choosing a resolution");
             return Ok(None);
@@ -504,7 +526,8 @@ async fn pick_mode_popup(
             Ok(None)
         }
         PickOutcome::Unavailable(reason) => {
-            let mode = picker::default_for(&ordered)
+            let mode = recommended
+                .or_else(|| picker::default_for(&ordered))
                 .ok_or_else(|| anyhow!("no supported video mode is available"))?;
             warn!(
                 "resolution picker unavailable ({reason}); using TV-supported default mode {mode}"
@@ -517,13 +540,14 @@ async fn pick_mode_popup(
 /// Decide the stream mode once the Fire TV has reported its actual M3
 /// capabilities. With `--mode` (or a mode chosen from cached capabilities)
 /// the requested mode must be supported by the TV; otherwise a popup offers
-/// only the TV-supported modes (common modes first). Returns `Ok(None)` if
-/// the user cancelled the resolution popup.
+/// only the TV-supported modes with the current screen-matched recommendation
+/// first. Returns `Ok(None)` if the user cancelled the resolution popup.
 async fn choose_from_capabilities(
     requested_mode: Option<Mode>,
     audio: bool,
     params: &SinkParams,
     peer: &Peer,
+    screen_size: Option<(u32, u32)>,
     shutdown: &mut ShutdownFuture,
 ) -> Result<Option<SelectedFormats>> {
     let supported = params.supported_modes();
@@ -540,7 +564,7 @@ async fn choose_from_capabilities(
             .map_err(|e| anyhow!("{e}"))?;
         return Ok(Some(selected));
     }
-    let Some(mode) = pick_mode_popup(&supported, peer, shutdown).await? else {
+    let Some(mode) = pick_mode_popup(&supported, peer, screen_size, shutdown).await? else {
         return Ok(None);
     };
     let selected = params

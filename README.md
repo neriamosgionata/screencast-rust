@@ -85,18 +85,26 @@ Interactive selection:
   your choice. Cancelling exits cleanly without touching network/audio state.
 * **Resolution choices are linked to the actual TV capability.** When
   `--mode` is omitted, the resolution popup lists **only progressive modes that
-  the Fire TV itself advertised** in its WFD M3 capability response (CEA, VESA
-  and HH bitmaps), ordered with the common modes first
-  (`1920x1080p60 (16 Mbit/s)`, `1920x1080p30 (10 Mbit/s)`,
-  `1280x720p60 (7 Mbit/s)`, `1280x720p30 (4 Mbit/s)`, `640x480p60 (2 Mbit/s)`)
-  and the rest by pixel rate. Modes the TV does not support — including 4K,
-  1440p or 1600p when not advertised — never appear in the popup.
+  the Fire TV itself advertised** in its WFD M3 capability response, using the
+  valid WFD R1 tables (CEA indices 0–16, VESA 0–28, HH 0–11; interlaced CEA
+  modes excluded), ordered with the common modes first and the rest by pixel
+  rate. Modes the TV does not support never appear in the popup.
+* **Current PC screen resolution is recommended at the top.** The popup text
+  shows the captured monitor's actual resolution (from the portal stream
+  properties, e.g. `PC screen: 2560x1600`). The best matching TV-supported mode
+  is placed first and labelled `(recommended)` — e.g. for a 2560×1600 panel and
+  this Fire TV: `1920x1080p60 (16 Mbit/s) (recommended)`.
+  * If the TV supports a mode with exactly the screen's width and height, the
+    highest-refresh-rate exact match is recommended.
+  * Otherwise the highest-resolution TV-supported mode (then highest fps) is
+    recommended.
 * How the popup gets the real capabilities:
   * Every live M3 exchange is saved per TV (keyed by its Wi-Fi Direct MAC) in
     `~/.cache/screenshare/tv_caps.json` (or `$XDG_CACHE_HOME/screenshare/`).
-  * On the next cast to a known TV, the resolution popup is shown immediately
-    using that TV's cached capabilities; the live M3 response still
-    re-validates the selection and refreshes the cache.
+  * On the next cast to a known TV, the resolution popup is shown right after
+    the GNOME capture dialog using that TV's cached capabilities and the chosen
+    monitor's current resolution; the live M3 response still re-validates the
+    selection and refreshes the cache.
   * On the first cast to an unknown TV, the handshake pauses after the live M3
     response, the popup appears with that TV's real modes, and the selection is
     applied before M4. If the TV times out while you choose, the capabilities
@@ -105,21 +113,28 @@ Interactive selection:
 * The TV picker appears only when several Wi-Fi Display sinks are discovered
   and `--sink` was not given. TV and resolution pickers are separate popups,
   because the resolution list depends on the TV's M3 capabilities.
-* `--mode` accepts aliases (`1080p60`, `1080p30`, `720p60`, `720p30`, `480p60`,
-  `1440p60`, `1600p30`, `4k30`, `4k60`, ...) or exact labels like
-  `1920x1080p60`. `--mode` and `--sink` skip the corresponding popup entirely,
-  so the tool can still be scripted. If the resolution popup cannot be shown
-  (no `zenity`/GUI), the best TV-supported mode is used with a warning.
+* `--mode` accepts aliases (`1080p60`, `1080p30`, `720p60`, `720p30`, `480p60`)
+  or exact labels like `1920x1080p60` / `1680x1050p60`. `--mode` and `--sink`
+  skip the corresponding popup entirely, so the tool can still be scripted.
+  If the resolution popup cannot be shown (no `zenity`/GUI), the best
+  TV-supported mode is used with a warning.
 
-The full 67-mode progressive WFD tables (CEA including 4K, VESA, HH) are built
-in, but a mode is only selectable/negotiated if the TV's M3 bitmaps advertise
-it. `--mode` requests are validated against the same M3 bitmaps. Interlaced
+The app covers all 54 progressive modes in the WFD R1 tables: CEA Table 34
+(indices 0–16; 13 progressive), VESA Table 35 (indices 0–28; 29 modes) and HH
+Table 36 (12 modes). A mode is selectable only if the TV's M3 bitmap advertises
+its bit; `--mode` requests are validated against the same bitmaps. Interlaced
 CEA modes (720x480i60, 720x576i50, 1080i50/60) are not supported because the
 capture/encode pipeline is progressive-only.
+
+Note: the Fire TV's M3 masks contain reserved high bits (`CEA ffffffff`,
+`VESA cfffffff`). Treating those as 4K/2560 modes is wrong for WFD R1 and led
+to a live failure where 2560x1440p60 was accepted at M4 but the TV never sent
+SETUP. The tables now follow the R1 spec strictly; this Fire TV therefore
+advertises 53 progressive modes and its maximum resolution/refresh is
+1920x1080p60.
 Bitrate defaults for the five common modes: 1080p60=16000, 1080p30=10000,
 720p60=7000, 720p30=4000, 480p60=2000 kbit/s; other modes use a
 bits-per-pixel heuristic capped at 20000 kbit/s (override with `--bitrate`).
-The 4K and 2560×1440/1600 modes have not yet been live-tested on the Fire TV.
 
 Stop with `Ctrl+C` (SIGINT) or SIGTERM; cleanup stops the media pipeline,
 closes the portal session, restores the audio sink, and deactivates/deletes the
@@ -149,7 +164,7 @@ temporary NetworkManager P2P profile.
 
 ## Measured offline on the target PC
 
-* `cargo test`: 48 tests covering WFD IE parsing, M3/M4 negotiation and
+* `cargo test`: 49 tests covering WFD IE parsing, M3/M4 negotiation and
   descriptor compatibility, RTSP framing, the full RTSP M1-M7 + IDR + TEARDOWN
   state machine against a fake sink, and a loopback RTP/MPEG-TS pipeline test
   (validates PT 33, <=7 TS packets/RTP datagram, PIDs 0x1011/0x1100, monotonic

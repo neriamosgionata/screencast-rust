@@ -46,7 +46,7 @@ pub struct Mode {
 // Fire TV advertises all bits of its CEA mask). Entries 2, 4, 9 and 14 are
 // interlaced; the media pipeline only produces progressive video, so the
 // picker and negotiation filters exclude them.
-const CEA_MODES: [(u32, u32, u32, bool); 27] = [
+const CEA_MODES: [(u32, u32, u32, bool); 17] = [
     (640, 480, 60, false),    // 0
     (720, 480, 60, false),    // 1
     (720, 480, 60, true),     // 2 interlaced
@@ -64,23 +64,12 @@ const CEA_MODES: [(u32, u32, u32, bool); 27] = [
     (1920, 1080, 50, true),   // 14 interlaced
     (1280, 720, 24, false),   // 15
     (1920, 1080, 24, false),  // 16
-    (3840, 2160, 24, false),  // 17
-    (3840, 2160, 25, false),  // 18
-    (3840, 2160, 30, false),  // 19
-    (3840, 2160, 50, false),  // 20
-    (3840, 2160, 60, false),  // 21
-    (4096, 2160, 24, false),  // 22
-    (4096, 2160, 25, false),  // 23
-    (4096, 2160, 30, false),  // 24
-    (4096, 2160, 50, false),  // 25
-    (4096, 2160, 60, false),  // 26
 ];
 
 // VESA modes: WFD Table 35 entries 0..28 (index 25 is 1680x1024p60 per the
-// specification), plus the higher VESA entries at bits 29..31 (2560x1440 /
-// 2560x1600) which some sinks/GND advertise in the same bitmap. Bit 32+
-// cannot be represented in the 32-bit VESA-Support field of M4.
-const VESA_MODES: [(u32, u32, u32, bool); 32] = [
+// specification; bits 29..31 are reserved and must not be interpreted as
+// resolution modes).
+const VESA_MODES: [(u32, u32, u32, bool); 29] = [
     (800, 600, 30, false),    // 0
     (800, 600, 60, false),    // 1
     (1024, 768, 30, false),   // 2
@@ -110,9 +99,6 @@ const VESA_MODES: [(u32, u32, u32, bool); 32] = [
     (1680, 1050, 30, false),  // 26
     (1680, 1050, 60, false),  // 27
     (1920, 1200, 30, false),  // 28
-    (2560, 1440, 30, false),  // 29
-    (2560, 1440, 60, false),  // 30
-    (2560, 1600, 30, false),  // 31
 ];
 
 // HH (handheld) modes, WFD Table 36.
@@ -208,25 +194,12 @@ impl Mode {
     }
 
     fn alias(value: &str) -> Option<Mode> {
-        let mode = |table, index| {
-            Self::all_modes()
-                .into_iter()
-                .find(|m| m.table == table && m.index == index)
-        };
         match value {
             "480p" | "480p60" | "640x480" => Some(Self::P480_60),
             "720p" | "720p60" => Some(Self::P720_60),
             "720p30" => Some(Self::P720_30),
             "1080p" | "1080p60" => Some(Self::P1080_60),
             "1080p30" => Some(Self::P1080_30),
-            "4k" | "4k60" | "2160p60" => mode(ModeTable::Cea, 21),
-            "4k30" | "2160p30" => mode(ModeTable::Cea, 19),
-            "4k24" | "2160p24" => mode(ModeTable::Cea, 17),
-            "4k25" | "2160p25" => mode(ModeTable::Cea, 18),
-            "4k50" | "2160p50" => mode(ModeTable::Cea, 20),
-            "1440p" | "1440p60" => mode(ModeTable::Vesa, 30),
-            "1440p30" => mode(ModeTable::Vesa, 29),
-            "1600p30" => mode(ModeTable::Vesa, 31),
             _ => None,
         }
     }
@@ -799,20 +772,27 @@ wfd_audio_codecs: AAC 00000001 00\n";
     #[test]
     fn mode_tables_cover_all_progressive_standard_modes() {
         let modes = Mode::all_progressive();
-        assert_eq!(Mode::all_modes().len(), 27 + 32 + 12);
-        assert_eq!(modes.len(), 67);
+        assert_eq!(Mode::all_modes().len(), 17 + 29 + 12);
+        assert_eq!(modes.len(), 13 + 29 + 12);
         assert!(modes.iter().all(|m| !m.interlaced));
         assert!(modes.iter().all(|m| m.index < 32));
         let l = |s: &str| Mode::from_cli(s).unwrap();
         assert_eq!(l("1080p60"), Mode::P1080_60);
         assert_eq!(l("1920x1080p60"), Mode::P1080_60);
-        assert_eq!(l("4k30"), l("3840x2160p30"));
-        assert_eq!(l("4k60").index, 21);
-        assert_eq!(l("2560x1440p60").table, ModeTable::Vesa);
-        assert_eq!(l("2560x1600p30").index, 31);
+        assert_eq!(l("1680x1050p60"), Mode {
+            table: ModeTable::Vesa,
+            index: 27,
+            width: 1680,
+            height: 1050,
+            fps: 60,
+            interlaced: false,
+        });
         assert_eq!(l("800x480p30").table, ModeTable::Hh);
         assert_eq!(l("1920x1080"), Mode::P1080_60);
         assert!(Mode::from_cli("bogus").is_none());
+        // Reserved-bit modes are not part of the WFD R1 tables.
+        assert!(Mode::from_cli("4k30").is_none());
+        assert!(Mode::from_cli("2560x1440p60").is_none());
         // Interlaced entries exist in the raw table but are not offered/parsed.
         assert_eq!(Mode::all_modes().iter().filter(|m| m.interlaced).count(), 4);
         assert!(Mode::from_cli("1920x1080i60").is_none());
@@ -850,25 +830,20 @@ wfd_audio_codecs: AAC 00000001 00\n";
             "00 00 01 01 00000100 00000000 00000000 00 0000 0000 00 none none"
         );
         assert_eq!(
-            desc_for("4k30"),
-            "00 00 01 01 00080000 00000000 00000000 00 0000 0000 00 none none"
-        );
-        assert_eq!(
-            desc_for("2560x1440p60"),
-            "00 00 01 01 00000000 40000000 00000000 00 0000 0000 00 none none"
+            desc_for("1680x1050p60"),
+            "00 00 01 01 00000000 08000000 00000000 00 0000 0000 00 none none"
         );
         assert_eq!(
             desc_for("800x480p30"),
             "00 00 01 01 00000000 00000000 00000001 00 0000 0000 00 none none"
         );
         let modes = sink.supported_modes();
-        assert_eq!(modes.len(), 67);
+        assert_eq!(modes.len(), 13 + 29 + 12);
         let b = |name: &str| sink.select(Mode::from_cli(name).unwrap(), false).unwrap().mode.default_bitrate_kbps();
         assert_eq!(b("1080p60"), 16000);
         assert_eq!(b("1080p30"), 10000);
         assert_eq!(b("720p60"), 7000);
-        assert_eq!(b("4k60"), 20000);
-        assert_eq!(b("2560x1600p30"), 16000);
+        assert_eq!(b("1680x1050p60"), 14000);
         assert!(Mode::from_cli("640x360p30").unwrap().default_bitrate_kbps() >= 1500);
     }
 

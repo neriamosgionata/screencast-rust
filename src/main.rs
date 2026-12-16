@@ -82,7 +82,7 @@ struct CastArgs {
     #[arg(long, value_name = "NAME_OR_MAC")]
     sink: Option<String>,
 
-    /// Video resolution/mode: any progressive WFD mode by alias (1080p60, 1080p30, 720p60, 720p30, 480p60, 1440p60, 1600p30, 4k30, 4k60) or exact label (e.g. 1920x1080p60). Omit to choose from the popup (also used to pick the Fire TV when several are found)
+    /// Video resolution/mode: any progressive WFD mode by alias (1080p60, 1080p30, 720p60, 720p30, 480p60) or exact label (e.g. 1920x1080p60, 1680x1050p60). Omit to choose from the TV-supported popup
     #[arg(long, value_parser = parse_mode)]
     mode: Option<Mode>,
 
@@ -110,7 +110,7 @@ struct CastArgs {
 fn parse_mode(value: &str) -> std::result::Result<Mode, String> {
     Mode::from_cli(value).ok_or_else(|| {
         format!(
-            "invalid mode '{value}' (use an alias like 1080p60, 1440p60, 1600p30, 4k30, 4k60 or an exact label like 1920x1080p60)"
+            "invalid mode '{value}' (use an alias like 1080p60, 1080p30, 720p60, 720p30, 480p60 or an exact label like 1920x1080p60)"
         )
     })
 }

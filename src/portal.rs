@@ -51,6 +51,7 @@ pub struct PortalSession {
     conn: Connection,
     session_handle: OwnedObjectPath,
     node_id: u32,
+    stream_size: Option<(u32, u32)>,
     fd: OwnedFd,
     closed: bool,
 }
@@ -101,7 +102,7 @@ impl PortalSession {
         // Close the session on any failure from here on so GNOME does not
         // keep a stale screen-share indicator around.
         let result = Self::select_and_start(&conn, &session_handle, &nonce).await;
-        let (node_id, fd) = match result {
+        let (node_id, fd, stream_size) = match result {
             Ok(v) => v,
             Err(e) => {
                 close_portal_session(&conn, &session_handle).await;
@@ -109,11 +110,12 @@ impl PortalSession {
             }
         };
 
-        info!(node_id, "portal monitor capture ready");
+        info!(node_id, ?stream_size, "portal monitor capture ready");
         Ok(PortalSession {
             conn,
             session_handle,
             node_id,
+            stream_size,
             fd,
             closed: false,
         })
@@ -123,7 +125,7 @@ impl PortalSession {
         conn: &Connection,
         session_handle: &OwnedObjectPath,
         nonce: &str,
-    ) -> Result<(u32, OwnedFd), PortalError> {
+    ) -> Result<(u32, OwnedFd, Option<(u32, u32)>), PortalError> {
         // --- SelectSources ---
         let select_token = format!("ss_select_{}", &nonce[8..16]);
         let select_path = predicted_request_path(conn, &select_token);
@@ -177,11 +179,12 @@ impl PortalSession {
             .remove("streams")
             .ok_or_else(|| PortalError::Unexpected("Start response missing streams".into()))?;
         let streams = variant_as_streams(streams_val)?;
-        let (node_id, _props) = streams
+        let (node_id, props) = streams
             .into_iter()
             .next()
             .ok_or_else(|| PortalError::Unexpected("portal returned no screen streams".into()))?;
-        debug!(node_id, "portal stream node id received");
+        let stream_size = extract_stream_size(&props);
+        debug!(node_id, ?stream_size, "portal stream received");
 
         // --- OpenPipeWireRemote ---
         let empty: HashMap<&str, Variant<'_>> = HashMap::new();
@@ -203,11 +206,17 @@ impl PortalSession {
             .map_err(|e| PortalError::Unexpected(format!("OpenPipeWireRemote reply: {e}")))?;
         let fd: OwnedFd = portal_fd.into();
 
-        Ok((node_id, fd))
+        Ok((node_id, fd, stream_size))
     }
 
     pub fn node_id(&self) -> u32 {
         self.node_id
+    }
+
+    /// Size in pixels of the monitor selected in the GNOME screen-share
+    /// dialog (the current PC screen resolution being captured).
+    pub fn stream_size(&self) -> Option<(u32, u32)> {
+        self.stream_size
     }
 
     /// Duplicate the portal PipeWire fd for handing to `pipewiresrc`. The
@@ -319,6 +328,28 @@ fn check_response(code: u32, what: &str) -> Result<(), PortalError> {
         other => Err(PortalError::Unexpected(format!(
             "{what} returned response code {other}"
         ))),
+    }
+}
+
+/// Pull the stream `size` property (D-Bus type `(ii)`) out of the portal's
+/// Start results, giving the current pixel resolution of the captured monitor.
+fn extract_stream_size(props: &HashMap<String, OwnedVariant>) -> Option<(u32, u32)> {
+    let v = props.get("size")?;
+    match &**v {
+        Variant::Structure(s) => {
+            let fields = s.fields();
+            if fields.len() < 2 {
+                return None;
+            }
+            let w = i32::try_from(&fields[0]).ok()?;
+            let h = i32::try_from(&fields[1]).ok()?;
+            if w > 0 && h > 0 {
+                Some((w as u32, h as u32))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
