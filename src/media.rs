@@ -9,6 +9,8 @@
 //! * tiny, bounded queues around the muxer/payloader
 //! * pad probes are only counter increments; no per-packet allocations
 
+use std::collections::HashMap;
+use std::fs;
 use std::net::IpAddr;
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,34 +99,155 @@ fn ensure_init() -> Result<(), MediaError> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct VaElements {
+    encoder: String,
+    postproc: String,
+}
+
+/// Path of the DRM render node used by the Wayland compositor (GNOME Shell).
+/// Mutter's ScreenCast DMA-BUF buffers carry this GPU's format modifiers, so
+/// VA-API postprocessing/encoding must use the same device to import them
+/// zero-copy; otherwise PipeWire rejects negotiation with "no more input
+/// formats". `SCREENSHARE_VA_DEVICE` overrides the detected path.
+fn compositor_render_node() -> Option<String> {
+    if let Ok(path) = std::env::var("SCREENSHARE_VA_DEVICE") {
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    let uid = unsafe { libc::geteuid() };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let pid = entry.file_name();
+        let Some(pid) = pid.to_str() else { continue };
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let status = match fs::read_to_string(proc_dir.join("status")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let same_uid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+            == Some(uid);
+        if !same_uid {
+            continue;
+        }
+        let comm = fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
+        if comm.trim() != "gnome-shell" {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(proc_dir.join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let target = target.to_string_lossy();
+            if let Some(name) = target.strip_prefix("/dev/dri/") {
+                if name.starts_with("renderD") {
+                    *counts.entry(target.into_owned()).or_default() += 1;
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(path, _)| path)
+}
+
+fn element_device_path(name: &str) -> Option<String> {
+    let elem = gst::ElementFactory::make(name).name("va-probe").build().ok()?;
+    if elem.find_property("device-path").is_none() {
+        return None;
+    }
+    Some(elem.property::<String>("device-path"))
+}
+
+fn find_va_element(kind: &str, render_node: &str) -> Option<String> {
+    let registry = gst::Registry::get();
+    for feature in registry.features_by_plugin("va") {
+        let Ok(factory) = feature.downcast::<gst::ElementFactory>() else {
+            continue;
+        };
+        let name = factory.name().to_string();
+        if !name.starts_with("va") || !name.ends_with(kind) {
+            continue;
+        }
+        if element_device_path(&name).as_deref() == Some(render_node) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// VA-API elements matching the compositor's render node. The GStreamer VA
+/// plugin registers one element per DRM render node (the first as
+/// `vah264enc`/`vapostproc`, additional ones prefixed with `renderDNNN`).
+fn va_elements() -> &'static VaElements {
+    static VA: OnceLock<VaElements> = OnceLock::new();
+    VA.get_or_init(|| {
+        let _ = ensure_init();
+        if let Some(render_node) = compositor_render_node() {
+            if let (Some(encoder), Some(postproc)) = (
+                find_va_element("h264enc", &render_node),
+                find_va_element("postproc", &render_node),
+            ) {
+                info!(
+                    render_node = %render_node,
+                    encoder = %encoder,
+                    postproc = %postproc,
+                    "using VA-API device matching the compositor"
+                );
+                return VaElements {
+                    encoder,
+                    postproc,
+                };
+            }
+        }
+        VaElements {
+            encoder: "vah264enc".to_string(),
+            postproc: "vapostproc".to_string(),
+        }
+    })
+}
+
 /// GStreamer elements required for a pipeline configuration.
-pub fn required_elements(test_pattern: bool, with_audio: bool) -> Vec<&'static str> {
+pub fn required_elements(test_pattern: bool, with_audio: bool) -> Vec<String> {
+    let va = va_elements();
     let mut elements = vec![
-        "vah264enc",
-        "h264parse",
-        "mpegtsmux",
-        "rtpmp2tpay",
-        "udpsink",
+        va.encoder.clone(),
+        "h264parse".to_string(),
+        "mpegtsmux".to_string(),
+        "rtpmp2tpay".to_string(),
+        "udpsink".to_string(),
     ];
     if test_pattern {
-        elements.push("videotestsrc");
+        elements.push("videotestsrc".to_string());
     } else {
-        elements.push("pipewiresrc");
-        elements.push("capsfilter");
-        elements.push("videorate");
+        elements.push("pipewiresrc".to_string());
+        elements.push("capsfilter".to_string());
+        elements.push("videorate".to_string());
         // Scaling + aspect-preserving borders + colour conversion are done on
         // the GPU by vapostproc (VA-API VPP), avoiding a CPU videoscale pass.
         // pipewiresrc receives DMA-BUF frames directly from Mutter.
-        elements.push("vapostproc");
+        elements.push(va.postproc.clone());
     }
     if with_audio {
-        elements.push("audioresample");
-        elements.push("audioconvert");
-        elements.push("avenc_aac");
+        elements.push("audioresample".to_string());
+        elements.push("audioconvert".to_string());
+        elements.push("avenc_aac".to_string());
         if test_pattern {
-            elements.push("audiotestsrc");
+            elements.push("audiotestsrc".to_string());
         } else {
-            elements.push("pulsesrc");
+            elements.push("pulsesrc".to_string());
         }
     }
     elements
@@ -148,13 +271,15 @@ fn encoder_properties(cfg: &PipelineConfig) -> String {
     )
 }
 
-/// DMA-BUF caps accepted by `vapostproc` on the current GPU/VA driver.
-/// `pipewiresrc` needs explicit `format`/`drm-format` in its downstream caps
-/// to negotiate DMA-BUF instead of SHM with Mutter; querying the postprocessor
-/// template keeps modifiers/formats portable across AMD/Intel drivers.
+/// DMA-BUF caps accepted by the selected VA postprocessor on the compositor's
+/// GPU. `pipewiresrc` needs explicit `format`/`drm-format` in its downstream
+/// caps to negotiate DMA-BUF instead of SHM with Mutter; querying the
+/// postprocessor template keeps modifiers/formats portable across drivers and
+/// matches the GPU that produced the portal buffers.
 fn dmabuf_filter_caps() -> Result<gst::Caps, MediaError> {
-    let factory = gst::ElementFactory::find("vapostproc")
-        .ok_or_else(|| MediaError::MissingElements("vapostproc".to_string()))?;
+    let va = va_elements();
+    let factory = gst::ElementFactory::find(&va.postproc)
+        .ok_or_else(|| MediaError::MissingElements(va.postproc.clone()))?;
     let dmabuf = gst::Caps::builder("video/x-raw")
         .features(["memory:DMABuf"])
         .build();
@@ -167,7 +292,10 @@ fn dmabuf_filter_caps() -> Result<gst::Caps, MediaError> {
             (!inter.is_empty()).then_some(inter)
         })
         .ok_or_else(|| {
-            MediaError::Runtime("vapostproc has no negotiated DMA-BUF sink caps".to_string())
+            MediaError::Runtime(format!(
+                "{} has no negotiated DMA-BUF sink caps",
+                va.postproc
+            ))
         })?;
     Ok(caps)
 }
@@ -184,6 +312,17 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
     let port = cfg.target.port;
+    let va = va_elements();
+    let postproc = &va.postproc;
+    let encoder = &va.encoder;
+    // Mutter's DMA-BUF screen cast is damage-driven/variable-rate (and the
+    // panel can be up to 165 Hz). Without keepalives the source can deliver
+    // sparse bursts, making videorate emit catch-up bursts that the small
+    // leaky encoder queue drops (encoded fps fell to ~40-50). Resending the
+    // last PipeWire buffer at half the target frame interval fills idle gaps
+    // safely below one frame period; when the screen updates faster,
+    // videorate drops the excess frames.
+    let keepalive_ms = (1000 / (fps.max(1) * 2)).max(1);
 
     let video_chain = match &cfg.source {
         PipelineSource::Portal { node_id, fd, .. } => format!(
@@ -191,18 +330,18 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
             // during fullscreen direct scanout (the stream gets no frames until
             // compositing resumes, e.g. mouse movement); DMA-BUF streams keep
             // updating. It also avoids the SHM copy before GPU processing.
-            // `dmafilter` receives the runtime DMA-BUF caps supported by
-            // vapostproc on this GPU (built in MediaPipeline::build) because
-            // pipewiresrc requires explicit format/drm-format caps to offer
-            // DMA-BUF (a bare memory:DMABuf filter is rejected by its caps
-            // sanitizer).
-            "pipewiresrc name=vsrc path={node_id} fd={fd} do-timestamp=true ! \
+            // `dmafilter` receives the runtime DMA-BUF caps supported by the VA
+            // postprocessor on the compositor's GPU (built in
+            // MediaPipeline::build) because pipewiresrc requires explicit
+            // format/drm-format caps to offer DMA-BUF (a bare memory:DMABuf
+            // filter is rejected by its caps sanitizer).
+            "pipewiresrc name=vsrc path={node_id} fd={fd} do-timestamp=true keepalive-time={keepalive_ms} ! \
              capsfilter name=dmafilter ! \
              videorate ! \
-             vapostproc add-borders=true ! \
+             {postproc} add-borders=true ! \
              video/x-raw(memory:VAMemory),format=NV12,width={w},height={h},framerate={fps}/1 ! \
              queue name=vqueue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
-             vah264enc name=venc {enc} ! \
+             {encoder} name=venc {enc} ! \
              h264parse config-interval=-1 ! \
              video/x-h264,stream-format=byte-stream,profile=constrained-baseline ! \
              queue name=vmuxq max-size-buffers=32 max-size-bytes=0 max-size-time=0 ! \
@@ -212,7 +351,7 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
             "videotestsrc name=vsrc is-live=true pattern=smpte ! \
              video/x-raw,format=NV12,width={w},height={h},framerate={fps}/1 ! \
              queue name=vqueue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
-             vah264enc name=venc {enc} ! \
+             {encoder} name=venc {enc} ! \
              h264parse config-interval=-1 ! \
              video/x-h264,stream-format=byte-stream,profile=constrained-baseline ! \
              queue name=vmuxq max-size-buffers=32 max-size-bytes=0 max-size-time=0 ! \
@@ -399,9 +538,11 @@ impl MediaPipeline {
 
     /// Transition the pipeline to PLAYING.
     pub fn start(&mut self) -> Result<(), MediaError> {
-        self.started = Instant::now();
         match self.pipeline.set_state(gst::State::Playing) {
             Ok(_) => {
+                // Start the elapsed/fps window once PLAYING is reached; the
+                // state change itself waits for live capture negotiation.
+                self.started = Instant::now();
                 info!(
                     mode = %self.mode,
                     audio = self.audio_enabled,
@@ -510,8 +651,12 @@ mod tests {
             av_offset_ms: 0,
         };
         let desc = pipeline_description(&cfg);
+        let va = va_elements();
         assert!(desc.contains("videotestsrc"));
-        assert!(desc.contains("vah264enc name=venc bitrate=7000 key-int-max=60"));
+        assert!(desc.contains(&format!(
+            "{} name=venc bitrate=7000 key-int-max=60",
+            va.encoder
+        )));
         assert!(desc.contains("mux.sink_4113"));
         assert!(desc.contains("mux.sink_4352"));
         assert!(desc.contains("mpegtsmux name=mux alignment=7"));
@@ -547,13 +692,16 @@ mod tests {
         let desc = pipeline_description(&cfg);
         // DMA-BUF capture avoids the Mutter SHM direct-scanout freeze and
         // keeps the capture path copy-free.
-        assert!(desc.contains("pipewiresrc name=vsrc path=42 fd=7 do-timestamp=true"));
+        assert!(desc.contains(
+            "pipewiresrc name=vsrc path=42 fd=7 do-timestamp=true keepalive-time=8"
+        ));
         assert!(desc.contains("capsfilter name=dmafilter"));
         assert!(!desc.contains("intervideosink"));
         assert!(!desc.contains("intervideosrc"));
         assert!(desc.contains("videorate"));
         // Scaling/CSC must happen on the GPU (vapostproc), not CPU videoscale.
-        assert!(desc.contains("vapostproc add-borders=true"));
+        let va = va_elements();
+        assert!(desc.contains(&format!("{} add-borders=true", va.postproc)));
         assert!(!desc.contains("videoscale"));
         assert!(desc.contains(
             "video/x-raw(memory:VAMemory),format=NV12,width=1920,height=1080,framerate=60/1"

@@ -69,8 +69,10 @@ The app waits up to 60 seconds for the TV to connect to TCP port 7236 on the Wi-
 ## Black flicker, frozen picture or black screen
 
 - The pipeline captures with DMA-BUF (`pipewiresrc ! video/x-raw(memory:DMABuf) ! videorate ! vapostproc ...`). This fixes two capture-path problems: the old `intervideosrc` black-frame timeout (brief whole-screen black flashes) and Ubuntu 26.04/mutter 50.1's SHM screencast bug where fullscreen video freezes the TV picture while audio continues until the mouse moves. Make sure you are running a freshly built binary.
+- If pipeline startup fails with `GstPipeWireSrc ... no more input formats`, the VA-API device selected for `vapostproc`/`vah264enc` is on a different GPU than the GNOME compositor that produced the portal DMA-BUF buffers (common on dual-GPU laptops). The app normally auto-selects the VA elements matching GNOME Shell's render node; if detection fails, set `SCREENSHARE_VA_DEVICE=/dev/dri/renderDNNN` to the render node GNOME Shell uses (see `ls -l /proc/$(pgrep -x gnome-shell)/fd | grep renderD`).
 - Protected/DRM video may render black on the TV even while the rest of the desktop works; the app does not bypass content protection.
 - Isolated brief blocky artifacts can happen if a Wi-Fi Direct UDP packet is lost, since Miracast/WFD has no retransmission; they should clear at the next keyframe (within about a second). If they are frequent, see [Stutter or instability](#stutter-or-instability) and try lowering bitrate/mode or reducing Wi-Fi interference.
+- If capture fps is low on a static screen (Mutter's screen cast is damage-driven), `pipewiresrc keepalive-time` replenishes the last frame at half the target frame interval; a unit test asserts the configured pipeline keeps this enabled.
 
 ## Stopping and cleanup
 

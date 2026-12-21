@@ -45,13 +45,13 @@ CPU usage dropped **~45–50%**; scaling work moved to the otherwise idle iGPU f
 The original pipeline used `intervideosink`/`intervideosrc` to bridge the portal node into `videorate`; `intervideosrc`'s default timeout (1 s) injected black frames during capture stalls and caused occasional whole-screen black flashes. The pipeline now captures **DMA-BUF directly**:
 
 ```
-pipewiresrc -> capsfilter(DMA-BUF caps from vapostproc) -> videorate
-  -> vapostproc add-borders=true -> VAMemory NV12 -> queue -> vah264enc
+pipewiresrc -> capsfilter(DMA-BUF caps from selected VA postproc) -> videorate
+  -> VA postproc add-borders=true -> VAMemory NV12 -> queue -> matching VA H.264 enc
 ```
 
-The capsfilter is populated at build time from `vapostproc`'s sink template DMA-BUF caps (`format=DMA_DRM` plus `drm-format` modifiers); this is needed because `pipewiresrc` rejects a bare `memory:DMABuf` filter and keeps the modifier list portable across GPU drivers.
+The capsfilter is populated at build time from the selected VA postprocessor's sink template DMA-BUF caps (`format=DMA_DRM` plus `drm-format` modifiers); this is needed because `pipewiresrc` rejects a bare `memory:DMABuf` filter and keeps the modifier list portable across GPU drivers. On multi-GPU systems the GStreamer VA plugin registers per-render-node elements (`varenderD129postproc`/`varenderD129h264enc` alongside the default `vapostproc`/`vah264enc`); the app detects GNOME Shell's render node and selects the matching pair (override with `SCREENSHARE_VA_DEVICE`). Using the wrong GPU gives a different DRM modifier and PipeWire fails DMA-BUF negotiation with `no more input formats`. `pipewiresrc keepalive-time` is set to half the target frame interval because Mutter's DMA-BUF screen cast is damage-driven/variable-rate; this prevents sparse idle periods from making `videorate` emit catch-up bursts that the leaky encoder queue drops.
 
-This removes the inter-video pair (and its black-frame timeout) and fixes the fullscreen freeze caused by Ubuntu 26.04's mutter 50.1 SHM screencast bug: with an SHM `pipewiresrc`, a fullscreen video handed to direct scanout stops producing frames (the TV shows the last frame while audio continues) until compositing resumes (e.g. moving the mouse). DMA-BUF consumers are unaffected. It also avoids a full-screen shared-memory copy before GPU processing: live 1080p60 profiling with the DMA-BUF pipeline measured **~13% of one core** (down from ~30–32% with the SHM/intervideo path), ~29% iGPU busy, ~133 MB RSS, ~60 fps and ~16.7 Mbit/s RTP. Unit tests assert the portal pipeline uses `capsfilter name=dmafilter` and no `intervideosink`/`intervideosrc`, and that `vapostproc` exposes negotiable DMA-BUF caps.
+This removes the inter-video pair (and its black-frame timeout) and fixes the fullscreen freeze caused by Ubuntu 26.04's mutter 50.1 SHM screencast bug: with an SHM `pipewiresrc`, a fullscreen video handed to direct scanout stops producing frames (the TV shows the last frame while audio continues) until compositing resumes (e.g. moving the mouse). DMA-BUF consumers are unaffected. It also avoids a full-screen shared-memory copy before GPU processing: live 1080p60 profiling with the DMA-BUF pipeline measured **~13% of one core** (down from ~30–32% with the SHM/intervideo path), ~29% iGPU busy, ~133 MB RSS, ~60 fps and ~16.7 Mbit/s RTP. Unit tests assert the portal pipeline uses `capsfilter name=dmafilter` and no `intervideosink`/`intervideosrc`, and that the selected VA postproc exposes negotiable DMA-BUF caps.
 
 ## Network optimization
 
