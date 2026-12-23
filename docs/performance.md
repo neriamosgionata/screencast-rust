@@ -83,6 +83,10 @@ However, it introduced deterministic **~1-second lag spikes** in live playback, 
 
 The pacer was therefore removed: `udpsink` is back to `sync=false async=false` (no `max-bitrate`), so keyframes are sent immediately while the packetisation, QoS and MTU improvements remain. A regression unit test asserts that the pipeline does not contain `max-bitrate`.
 
+### Socket send-buffer sizing for keyframe bursts
+
+Live profiling of an unpaced 1080p60 cast showed the 1-second IDR keyframe emitted as a ~170-packet burst (peak interface rate 40–57 Mbit/s over ~50 ms). The Linux default UDP send buffer (`net.core.wmem_default` = 208 KiB) was smaller than the burst's skb truesize (~400 KiB), so `udpsink` hit full-socket send errors and skipped/dropped 1–3 RTP packets per second (`/proc/net/snmp` `UdpSndbufErrors` rose ~2/s). Those drops cause decoder artifacts and receiver resync/lag episodes. `udpsink` now sets `buffer-size=1048576` (1 MiB; `net.core.wmem_max` is 4 MiB here) to absorb the keyframe burst without adding sender-side pacing delay; the pipeline description test asserts the setting.
+
 ## Verification status
 
 ### Live Fire TV verification (earlier build)

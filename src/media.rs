@@ -390,11 +390,15 @@ pub fn pipeline_description(cfg: &PipelineConfig) -> String {
     // backs up the queue and delays subsequent video and audio packets every
     // second. Send RTP immediately instead; the payloader already keeps
     // packetisation minimal (7 TS packets/RTP, no RTP extensions).
+    //
+    // Use a 1 MiB socket send buffer: a keyframe burst is ~170 RTP packets and
+    // skb truesize exceeds the default 208 KiB Linux socket limit, causing
+    // udpsink send errors (dropped RTP packets) and artifacts every GOP.
     let tail = format!(
         "mpegtsmux name=mux alignment=7 ! \
          queue name=payq max-size-buffers=16 max-size-bytes=0 max-size-time=0 ! \
          rtpmp2tpay name=pay ssrc=1 pt=33 perfect-rtptime=false timestamp-offset=0 seqnum-offset=0 mtu=1400 auto-header-extension=false ! \
-         udpsink name=usink host={host} port={port} sync=false async=false qos-dscp=34"
+         udpsink name=usink host={host} port={port} sync=false async=false qos-dscp=34 buffer-size=1048576"
     );
 
     match audio_chain {
@@ -665,7 +669,7 @@ mod tests {
         assert!(desc.contains("auto-header-extension=false"));
         // Deliver frames immediately: byte-rate pacing at the sink queues
         // keyframes and adds a deterministic per-keyframe delay to A/V.
-        assert!(desc.contains("sync=false async=false qos-dscp=34"));
+        assert!(desc.contains("sync=false async=false qos-dscp=34 buffer-size=1048576"));
         assert!(!desc.contains("max-bitrate"));
         assert!(desc.contains("port=54321"));
         assert!(!desc.contains("x264enc"));

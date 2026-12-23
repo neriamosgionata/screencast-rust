@@ -25,7 +25,8 @@ Media pipeline (GStreamer, driven from Rust; src/media.rs):
     -> audio/mpeg 48 kHz stereo -> queue -> mux.sink_4352
   mpegtsmux (alignment=7; PIDs 0x1011 video / 0x1100 audio)
     -> queue -> rtpmp2tpay (PT 33, mtu=1400, no RTP extensions)
-    -> udpsink (sync=false async=false, qos-dscp=34 AF41; no sender pacing)
+    -> udpsink (sync=false async=false, qos-dscp=34 AF41, 1 MiB send buffer;
+                no sender pacing)
 ```
 
 Key design choices:
@@ -119,8 +120,9 @@ The RTSP listener binds `0.0.0.0:7236` before P2P activation so the sink can con
   - `vapostproc add-borders=true` imports the DMA-BUF, performs GPU scaling, aspect-preserving black borders (16:10 desktop in 16:9 mode without stretching) and colour conversion into VA memory; the explicit VAMemory NV12 caps keep the encoder zero-copy.
 - Audio: `pulsesrc name=asrc device=<cast_sink>.monitor do-timestamp=true client-name=screenshare ! audioresample ! audioconvert ! avenc_aac name=aenc bitrate=128000 ! audio/mpeg,channels=2,rate=48000 ! queue name=amuxq max-size-buffers=64 max-size-bytes=0 max-size-time=150000000 ! mux.sink_4352`.
 - Test pattern source (`--test-pattern` / `selftest`) uses `videotestsrc` NV12 → queue → encoder and `audiotestsrc` → AAC instead of portal/pulse capture.
-- Mux/transport: `mpegtsmux name=mux alignment=7 ! queue name=payq max-size-buffers=16 max-size-bytes=0 max-size-time=0 ! rtpmp2tpay name=pay ssrc=1 pt=33 perfect-rtptime=false timestamp-offset=0 seqnum-offset=0 mtu=1400 auto-header-extension=false ! udpsink name=usink host=<sink_ip> port=<rtp_port> sync=false async=false qos-dscp=34`.
+- Mux/transport: `mpegtsmux name=mux alignment=7 ! queue name=payq max-size-buffers=16 max-size-bytes=0 max-size-time=0 ! rtpmp2tpay name=pay ssrc=1 pt=33 perfect-rtptime=false timestamp-offset=0 seqnum-offset=0 mtu=1400 auto-header-extension=false ! udpsink name=usink host=<sink_ip> port=<rtp_port> sync=false async=false qos-dscp=34 buffer-size=1048576`.
   - Packets are sent immediately (no `udpsink` `max-bitrate` pacing). GstBaseSink's byte limiter serializes a 1-second IDR keyframe across tens of milliseconds, queueing later video and audio behind it and producing a deterministic lag spike every second. `qos-dscp=34` marks RTP as AF41; `mtu=1400`/`auto-header-extension=false` keep packetisation at the 7-TS-packet/minimum-overhead layout.
+  - `udpsink buffer-size=1048576` (1 MiB) absorbs the per-second keyframe burst. With the Linux default ~208 KiB send buffer, the ~170-packet keyframe burst exceeded the socket skb-memory limit and `udpsink` skipped/dropped 1–3 RTP packets per GOP (`UdpSndbufErrors`), causing visible artifacts and receiver resync/lag.
 - A/V sync: live sources timestamp with the pipeline clock; `mpegtsmux` derives PTS/DTS and PCR. `--av-offset-ms` installs a buffer probe on the audio queue's src pad before the muxer to shift PTS/DTS by the requested offset (clamped at 0). Default offset is 0.
 - Probes/statistics: counters on `venc.src` (video frames), `aenc.src` (audio frames), and `pay.src` (RTP packets/bytes) feed the 2-second status line. Bus errors/EOS are drained by `poll_message()`.
 - Keyframe requests: M13 `wfd_idr_request` calls `force_keyframe()`, sending an `upstream-force-key-unit` event on `vmuxq.src`.
